@@ -1,18 +1,21 @@
 import streamlit as st
 from copy import deepcopy
 
+
 # ==========================================
-# 1. Scientific reference
+# 1. SCIENTIFIC REFERENCE
 # ==========================================
 
 SOURCE = "https://doi.org/10.1016/j.est.2026.122230"
 
+
 # ==========================================
-# 2. Literature baseline
+# 2. LITERATURE BASELINE
 # Aduama et al. (2026), Tables 12 and 13
 # ==========================================
 
 BASELINE = {
+
     "Lithium-ion": {
         "capex_power": 245.0,
         "capex_energy": 179.0,
@@ -44,8 +47,9 @@ BASELINE = {
     }
 }
 
+
 # ==========================================
-# 3. Parameter definitions and units
+# 3. PARAMETER DEFINITIONS AND UNITS
 # ==========================================
 
 PARAMETERS = {
@@ -58,36 +62,44 @@ PARAMETERS = {
     "lifetime": "Calendar lifetime (years)"
 }
 
+
 # ==========================================
-# 4. Session state
+# 4. SESSION STATE
 # ==========================================
 
 def initialize_parameters():
+
     if "technology_parameters" not in st.session_state:
+
         st.session_state["technology_parameters"] = deepcopy(
             BASELINE
         )
 
 
 def update_parameter(technology, parameter, widget_key):
+
     st.session_state["technology_parameters"][technology][
         parameter
     ] = st.session_state[widget_key]
 
 
 def reset_parameters():
+
     st.session_state["technology_parameters"] = deepcopy(
         BASELINE
     )
 
     for technology, parameters in BASELINE.items():
+
         for parameter, value in parameters.items():
+
             widget_key = f"input_{technology}_{parameter}"
+
             st.session_state[widget_key] = value
 
 
 # ==========================================
-# 5. Streamlit user interface
+# 5. STREAMLIT USER INTERFACE
 # ==========================================
 
 def show_technology_inputs():
@@ -99,7 +111,7 @@ def show_technology_inputs():
     st.subheader("Technology-specific parameters")
 
     st.info(
-        "The default parameters are based on "
+        "The preliminary default parameters are based on "
         "Aduama et al. (2026), Tables 12 and 13. "
         "All parameters can be modified for scenario "
         "and sensitivity analysis."
@@ -107,7 +119,8 @@ def show_technology_inputs():
 
     st.caption(
         "Reference: "
-        f"[Aduama et al. (2026) – Original publication]({SOURCE})"
+        f"[Aduama et al. (2026) – Original publication]({SOURCE}) "
+        "| Tables 12 and 13"
     )
 
     st.button(
@@ -117,19 +130,26 @@ def show_technology_inputs():
 
     st.divider()
 
-    # Table headers
-    columns = st.columns([2.4, 1.5, 1.5, 1.5, 1.8])
+
+    # ======================================
+    # TABLE HEADERS
+    # ======================================
+
+    columns = st.columns([2.4, 1.5, 1.5, 1.5])
 
     columns[0].markdown("**Parameter**")
     columns[1].markdown("**Lithium-ion**")
     columns[2].markdown("**Pumped Hydro**")
     columns[3].markdown("**Hydrogen**")
-    columns[4].markdown("**Source**")
 
-    # Editable parameter rows
+
+    # ======================================
+    # EDITABLE PARAMETER ROWS
+    # ======================================
+
     for parameter, label in PARAMETERS.items():
 
-        columns = st.columns([2.4, 1.5, 1.5, 1.5, 1.8])
+        columns = st.columns([2.4, 1.5, 1.5, 1.5])
 
         columns[0].write(label)
 
@@ -138,6 +158,7 @@ def show_technology_inputs():
             widget_key = f"input_{technology}_{parameter}"
 
             if widget_key not in st.session_state:
+
                 st.session_state[widget_key] = (
                     st.session_state["technology_parameters"]
                     [technology][parameter]
@@ -147,10 +168,12 @@ def show_technology_inputs():
             max_value = None
 
             if parameter in ["efficiency", "dod"]:
+
                 min_value = 0.01
                 max_value = 100.0
 
             if parameter == "lifetime":
+
                 min_value = 1.0
 
             with columns[index + 1]:
@@ -171,20 +194,20 @@ def show_technology_inputs():
                     args=(technology, parameter, widget_key)
                 )
 
-        columns[4].caption(
-            f"[Aduama et al., Table 13]({SOURCE})"
-        )
-
     st.divider()
 
-    # Scientific limitations
+
+    # ======================================
+    # DATA QUALITY AND LIMITATIONS
+    # ======================================
+
     with st.expander("Data quality and limitations"):
 
         st.markdown("""
+        - The reference dataset is preliminary.
         - Energy CAPEX estimates refer to projected 2025 costs.
         - Monetary values retain their original USD units.
-        - Pumped hydro variable O&M costs are neglected
-          in the original publication.
+        - Pumped hydro variable O&M costs are neglected.
         - Hydrogen storage configuration requires
           further validation.
         - Costs are not yet harmonized to a common
@@ -193,7 +216,11 @@ def show_technology_inputs():
           not original literature values.
         """)
 
-    # Count modifications
+
+    # ======================================
+    # MODIFIED PARAMETERS
+    # ======================================
+
     modified = sum(
         st.session_state["technology_parameters"][tech][param]
         != BASELINE[tech][param]
