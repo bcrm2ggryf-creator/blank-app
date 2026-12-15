@@ -252,16 +252,121 @@ def comparison_tables(out, reference):
     return pd.DataFrame(summary),pd.DataFrame(energy),pd.DataFrame(lcos)
 
 
-def hourly_tab(p,fx,reference):
-    st.header('Hourly Grid Balancing | Germany 2025')
-    st.caption('Full calendar year (8,760 hours), simulated separately for each storage technology. Annual energy flows refer to operating year 1; LCOS includes the full project lifetime.')
+REFERENCE_LABEL='Germany | Annual reference values'
+HOURLY_LABEL='Germany | Hourly Grid Balancing 2025'
+
+
+def get_simulation(p,fx):
     try:
         version=SNAPSHOT.stat().st_mtime_ns if SNAPSHOT.is_file() else None
         with st.spinner('Loading historical 2025 data and calculating annual results…'):
             data,provenance=load_2025(version)
             out=annual_results(data,p,fx)
-    except (ValueError, OSError, requests.RequestException, KeyError) as exc:
-        st.error(f'2025 simulation unavailable: {exc}')
+        return data,provenance,out,None
+    except (ValueError,OSError,requests.RequestException,KeyError,TypeError) as exc:
+        return None,None,None,str(exc)
+
+
+def overview_hourly_result(p,fx,result):
+    """Use exactly the same annual flows and cost parts as the Hourly tab."""
+    _,annual,parts=result
+    E=p['P']*p['tau']
+    cap=1000*(p['cP']*p['P']+p['cE']*E)/fx
+    costs={'CAPEX':cap,'O&M':annual['PV O&M EUR'].sum(),
+           'Charging electricity':annual['PV charging EUR'].sum(),'Grid fees':annual['PV grid EUR'].sum()}
+    rows=[]
+    for _,a in annual.iterrows():
+        t=int(a['Year'])
+        rows.append(dict(Year=t,Delivered_MWh=a['Delivered MWh'],Charged_MWh=a['Charged MWh'],
+            OM_EUR=a['O&M EUR'],Charging_EUR=a['Charging EUR'],Grid_fee_EUR_per_MWh=0. if t<=EXEMPT_YEARS else p['grid'],
+            Grid_EUR=a['Grid EUR'],Discount_divisor=(1+p['r'])**t,PV_energy_MWh=a['PV delivered MWh'],
+            PV_OM_EUR=a['PV O&M EUR'],PV_charging_EUR=a['PV charging EUR'],PV_grid_EUR=a['PV grid EUR'],
+            Simulated_cycles=a['DoD cycles'],Simulated_charging_price=a['Charging price EUR/MWh']))
+    return E,rows,costs,annual['PV delivered MWh'].sum(),parts
+
+
+def show_overview(p,fx,reference,simulation,use_hourly):
+    if use_hourly:
+        _,_,out,error=simulation
+        st.caption('Germany 2025 | Historical renewable-surplus dispatch; simulated annual energy and charging prices replace the manual reference inputs. All other project assumptions remain the same.')
+        if error is not None:
+            st.error(f'Hourly results unavailable: {error}. Select the annual reference scenario to view reference results. No reference values are substituted for missing simulation results.')
+            return
+        results={n:overview_hourly_result(p[n],fx,out[n]) for n in NAMES}
+    else:
+        results=reference
+        st.caption('Germany | Annual reference scenario: literature technology data, German market price and grid-fee assumptions, and assumed annual cycles (not measured German project operation). Values reflect current inputs; reset in Input Parameters to restore defaults.')
+
+    for c,n in zip(st.columns(3),NAMES):
+        total=sum(results[n][4].values())
+        delta=total-sum(reference[n][4].values())
+        c.metric(n,f'{total:.2f} €/MWh' if np.isfinite(total) else 'Undefined',
+                 delta=f'{delta:+.2f} €/MWh vs. reference' if use_hourly and np.isfinite(delta) else None,
+                 delta_color='inverse')
+    chart,menu=st.columns([4,1]); selected=menu.multiselect('Cost components',['CAPEX','O&M','Charging electricity','Grid fees'],default=['CAPEX','O&M','Charging electricity','Grid fees'])
+    frame=pd.DataFrame([{'Technology':n,'Component':k,'EUR/MWh':v} for n in NAMES for k,v in results[n][4].items() if k in selected and np.isfinite(v)],columns=['Technology','Component','EUR/MWh']);
+    if selected and not frame.empty: chart.plotly_chart(px.bar(frame,x='Technology',y='EUR/MWh',color='Component',barmode='relative',text_auto='.2f',category_orders={'Technology':NAMES}),use_container_width=True)
+    if any(not np.isfinite(sum(results[n][4].values())) for n in NAMES): st.warning('Undefined LCOS: no positive discounted lifetime discharge. Missing bars are not zero costs.')
+    st.subheader('Detailed calculation')
+    for n in NAMES:
+        E,rows,costs,pvE,parts=results[n]; a=p[n]
+        with st.expander(n):
+            g=texnum
+            eur=r'\;\mathrm{EUR}'
+            mwh=r'\;\mathrm{MWh}'
+            show_calculation('Nominal energy capacity', EQ[0],
+                rf'E_0={g(a["P"])}\times {g(a["tau"])}={g(E,2)}'+mwh)
+            show_calculation('Initial investment', EQ[1],
+                rf'C_{{capex}}=\frac{{1000\left({g(a["cP"])}\times {g(a["P"])}+{g(a["cE"])}\times {g(E)}\right)}}{{{g(fx)}}}={g(costs["CAPEX"],2)}'+eur)
+            t=st.selectbox('Operating year',range(1,int(a['T'])+1),key='year'+n+('hourly' if use_hourly else 'reference')); row=rows[t-1]
+            if use_hourly:
+                show_calculation('Annual delivered energy (hourly simulation)',r'E_{d,t}=\sum_{h=1}^{8760} E_{dis,t,h}',
+                    rf'E_{{d,{t}}}={g(row["Delivered_MWh"],2)}'+mwh)
+                show_calculation('Annual charged energy (hourly simulation)',r'E_{charge,t}=\sum_{h=1}^{8760}E_{ch,t,h}',
+                    rf'E_{{charge,{t}}}={g(row["Charged_MWh"],2)}'+mwh)
+                st.caption(f'Simulated DoD cycles: {row["Simulated_cycles"]:.2f}.')
+            else:
+                show_calculation('Annual delivered energy', EQ[2],
+                    rf'E_{{d,{t}}}={g(E)}\times {g(a["DoD"])}\times {g(a["eta"])}\times {g(a["N"])}\times (1-{g(a["d"])})^{{{t-1}}}={g(row["Delivered_MWh"],2)}'+mwh)
+                show_calculation('Annual charged energy', EQ[4],
+                    rf'E_{{charge,{t}}}=\frac{{{g(row["Delivered_MWh"],2)}}}{{{g(a["eta"])}}}={g(row["Charged_MWh"],2)}'+mwh)
+            show_calculation('Annual operation and maintenance costs', EQ[3],
+                rf'C_{{O\&M,{t}}}=\frac{{1000\times {g(a["f"])}\times {g(a["P"])}+{g(a["v"])}\times {g(row["Delivered_MWh"],2)}}}{{{g(fx)}}}={g(row["OM_EUR"],2)}'+eur)
+            if use_hourly:
+                st.markdown('**Annual charging electricity costs (hourly simulation)**')
+                st.latex(r'C_{charge,t}=\sum_{h=1}^{8760} E_{ch,t,h}p_h=E_{charge,t}\bar p_{elec,t}')
+                if row['Charged_MWh']>0:
+                    st.latex(rf'C_{{charge,{t}}}={g(row["Charged_MWh"],2)}\times ({g(row["Simulated_charging_price"],2)})={g(row["Charging_EUR"],2)}'+eur)
+                else:
+                    st.latex(rf'C_{{charge,{t}}}=0'+eur)
+                    st.caption('No charging; weighted charging price is undefined.')
+            else:
+                show_calculation('Annual charging electricity costs', EQ[5],
+                    rf'C_{{charge,{t}}}={g(row["Charged_MWh"],2)}\times {g(a["price"])}={g(row["Charging_EUR"],2)}'+eur)
+            st.markdown('**Applicable grid fee**'); st.latex(EQ[7])
+            st.latex(rf'p_{{grid,{t}}}={g(row["Grid_fee_EUR_per_MWh"],2)}\;\mathrm{{EUR/MWh}}')
+            show_calculation('Annual grid fees', EQ[6],
+                rf'C_{{grid,{t}}}={g(row["Charged_MWh"],2)}\times {g(row["Grid_fee_EUR_per_MWh"])}={g(row["Grid_EUR"],2)}'+eur)
+            show_calculation('Discount divisor',r'DF_t=(1+r)^t',
+                rf'DF_{{{t}}}=(1+{g(a["r"])})^{{{t}}}={g(row["Discount_divisor"],6)}')
+            st.caption('Displayed intermediate values are rounded; the calculation uses full precision.')
+            st.markdown('**Annual cash flows and energy**'); st.dataframe(pd.DataFrame(rows),hide_index=True)
+            st.markdown('**Discounted lifetime energy and costs**')
+            st.latex(rf'PV_E=\sum_{{t=1}}^{{T}}\frac{{E_{{d,t}}}}{{(1+r)^t}}={g(pvE,2)}'+mwh)
+            st.latex(rf'PV_C=C_{{capex}}+\sum_{{t=1}}^{{T}}\frac{{C_{{O\&M,t}}+C_{{charge,t}}+C_{{grid,t}}}}{{(1+r)^t}}={g(sum(costs.values()),2)}'+eur)
+            st.markdown('**Levelized cost of storage**'); st.latex(MAIN_COLOURED)
+            if pvE>1e-9:
+                st.latex(rf'LCOS=\frac{{{g(sum(costs.values()),2)}}}{{{g(pvE,2)}}}={g(sum(parts.values()),2)}\;\mathrm{{EUR/MWh}}')
+            else:
+                st.warning('LCOS undefined: no positive discounted lifetime discharge.')
+            st.dataframe(pd.DataFrame([{'Component':k,'Discounted EUR':costs[k],'EUR/MWh':v} for k,v in parts.items()]),hide_index=True)
+
+def hourly_tab(p,fx,reference,simulation):
+    st.header('Hourly Grid Balancing | Germany 2025')
+    st.caption('Full calendar year (8,760 hours), simulated separately for each storage technology. Annual energy flows refer to operating year 1; LCOS includes the full project lifetime.')
+    data,provenance,out,error=simulation
+    if error is not None:
+        st.error(f'2025 simulation unavailable: {error}')
         st.caption('The app automatically uses a local hourly_2025.csv snapshot if present; otherwise it retrieves the official Energy-Charts data. No estimated or synthetic results are shown. If the source is temporarily unavailable, refresh the app later or add the validated snapshot to the repository.')
         return
     summary,energy,lcos=comparison_tables(out,reference)
@@ -340,47 +445,16 @@ def main():
             cols[2].write(unit)
             cols[3].write(source)
     with overview:
-        st.header('Overview'); st.caption('German market scenario with literature technology data and assumed eligible 20-year grid-fee exemption; no hourly dispatch.'); results={n:calculate(p[n],fx) for n in NAMES}
-        for c,n in zip(st.columns(3),NAMES): c.metric(n,f'{sum(results[n][4].values()):.2f} €/MWh')
-        chart,menu=st.columns([4,1]); selected=menu.multiselect('Cost components',['CAPEX','O&M','Charging electricity','Grid fees'],default=['CAPEX','O&M','Charging electricity','Grid fees'])
-        frame=pd.DataFrame([{'Technology':n,'Component':k,'EUR/MWh':v} for n in NAMES for k,v in results[n][4].items() if k in selected]);
-        if selected: chart.plotly_chart(px.bar(frame,x='Technology',y='EUR/MWh',color='Component',barmode='relative',text_auto='.2f'),use_container_width=True)
-        st.subheader('Detailed calculation')
-        for n in NAMES:
-            E,rows,costs,pvE,parts=results[n]; a=p[n]
-            with st.expander(n):
-                g=texnum
-                eur=r'\;\mathrm{EUR}'
-                mwh=r'\;\mathrm{MWh}'
-                show_calculation('Nominal energy capacity', EQ[0],
-                    rf'E_0={g(a["P"])}\times {g(a["tau"])}={g(E,2)}'+mwh)
-                show_calculation('Initial investment', EQ[1],
-                    rf'C_{{capex}}=\frac{{1000\left({g(a["cP"])}\times {g(a["P"])}+{g(a["cE"])}\times {g(E)}\right)}}{{{g(fx)}}}={g(costs["CAPEX"],2)}'+eur)
-                t=st.selectbox('Operating year',range(1,int(a['T'])+1),key='year'+n); row=rows[t-1]
-                show_calculation('Annual delivered energy', EQ[2],
-                    rf'E_{{d,{t}}}={g(E)}\times {g(a["DoD"])}\times {g(a["eta"])}\times {g(a["N"])}\times (1-{g(a["d"])})^{{{t-1}}}={g(row["Delivered_MWh"],2)}'+mwh)
-                show_calculation('Annual charged energy', EQ[4],
-                    rf'E_{{charge,{t}}}=\frac{{{g(row["Delivered_MWh"],2)}}}{{{g(a["eta"])}}}={g(row["Charged_MWh"],2)}'+mwh)
-                show_calculation('Annual operation and maintenance costs', EQ[3],
-                    rf'C_{{O\&M,{t}}}=\frac{{1000\times {g(a["f"])}\times {g(a["P"])}+{g(a["v"])}\times {g(row["Delivered_MWh"],2)}}}{{{g(fx)}}}={g(row["OM_EUR"],2)}'+eur)
-                show_calculation('Annual charging electricity costs', EQ[5],
-                    rf'C_{{charge,{t}}}={g(row["Charged_MWh"],2)}\times {g(a["price"])}={g(row["Charging_EUR"],2)}'+eur)
-                st.markdown('**Applicable grid fee**'); st.latex(EQ[7])
-                st.latex(rf'p_{{grid,{t}}}={g(row["Grid_fee_EUR_per_MWh"],2)}\;\mathrm{{EUR/MWh}}')
-                show_calculation('Annual grid fees', EQ[6],
-                    rf'C_{{grid,{t}}}={g(row["Charged_MWh"],2)}\times {g(row["Grid_fee_EUR_per_MWh"])}={g(row["Grid_EUR"],2)}'+eur)
-                show_calculation('Discount divisor',r'DF_t=(1+r)^t',
-                    rf'DF_{{{t}}}=(1+{g(a["r"])})^{{{t}}}={g(row["Discount_divisor"],6)}')
-                st.caption('Displayed intermediate values are rounded; the calculation uses full precision.')
-                st.markdown('**Annual cash flows and energy**'); st.dataframe(pd.DataFrame(rows),hide_index=True)
-                st.markdown('**Discounted lifetime energy and costs**')
-                st.latex(rf'PV_E=\sum_{{t=1}}^{{T}}\frac{{E_{{d,t}}}}{{(1+r)^t}}={g(pvE,2)}'+mwh)
-                st.latex(rf'PV_C=C_{{capex}}+\sum_{{t=1}}^{{T}}\frac{{C_{{O\&M,t}}+C_{{charge,t}}+C_{{grid,t}}}}{{(1+r)^t}}={g(sum(costs.values()),2)}'+eur)
-                st.markdown('**Levelized cost of storage**'); st.latex(MAIN_COLOURED)
-                st.latex(rf'LCOS=\frac{{{g(sum(costs.values()),2)}}}{{{g(pvE,2)}}}={g(sum(parts.values()),2)}\;\mathrm{{EUR/MWh}}')
-                st.dataframe(pd.DataFrame([{'Component':k,'Discounted EUR':costs[k],'EUR/MWh':v} for k,v in parts.items()]),hide_index=True)
+        st.header('Overview')
+        scenario=st.radio('LCOS scenario | Germany', [REFERENCE_LABEL,HOURLY_LABEL],horizontal=True,key='overview_scenario')
+        use_hourly=scenario==HOURLY_LABEL
+        reference={n:calculate(p[n],fx) for n in NAMES}
+        # Streamlit tabs execute together. Fetch and simulate once per input set;
+        # both displays share the identical cached results.
+        simulation=get_simulation(p,fx)
+        show_overview(p,fx,reference,simulation,use_hourly)
     with hourly:
-        hourly_tab(p,fx,results)
+        hourly_tab(p,fx,reference,simulation)
 if __name__=='__main__':
     import sys
     if '--prepare-2025' in sys.argv:
