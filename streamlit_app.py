@@ -8,11 +8,11 @@ JUELCH = 'https://doi.org/10.1016/j.apenergy.2016.08.165'
 ADUAMA = 'https://doi.org/10.1016/j.est.2026.122230'
 PYPSA = 'https://github.com/PyPSA/technology-data/blob/master/outputs/costs_2025.csv'
 SMARD = 'https://www.bundesnetzagentur.de/1087156'
-ECB = 'https://data.ecb.europa.eu/data/concepts/united-states-dollar'
+ECB = 'https://data.ecb.europa.eu/data/datasets/EXR/EXR.A.USD.EUR.SP00.A'
 GRID = 'https://www.bundesnetzagentur.de/SharedDocs/Pressemitteilungen/EN/2026/20260527_agnes.html'
 SCHMIDT = 'https://doi.org/10.1016/j.joule.2018.12.008'
 PNNL = 'https://www.pnnl.gov/projects/esgc-cost-performance/lcos-estimates'
-FX = 1.13  # USD per EUR, ECB 2025 annual average
+FX = 1.13  # default USD per EUR, ECB 2025 annual average
 NAMES = ['Lithium-ion', 'Pumped Hydro', 'Hydrogen (cavern)']
 # Aduama Table 13: nominal energy capacity treated here as discharge-equivalent.
 # Hydrogen: PyPSA costs_2025, Hydrogen-charger/discharger/store rows.
@@ -42,6 +42,25 @@ BASE[NAMES[2]].update(cycle_life=0, self_discharge=100*(1-(1-.00017)**(1/24)),
                       degradation=0., ratio=1., charge_share=100*1038257.3947/(1038257.3947+1034058.8665))
 GENERAL = dict(hold=2., power=100., duration=8., cycles=250., years=30, wacc=8.,
                inflation=2., price=89.32, grid=0., grid_growth=2.)
+# Source-currency values are retained separately; calculation inputs are always EUR.
+USD_REFERENCE = {
+    NAMES[0]: dict(power=245., energy=179., fixed=8., variable=.3),
+    NAMES[1]: dict(power=1706., energy=169., fixed=15.9),
+    NAMES[2]: {},
+}
+MONETARY_KEYS = {'power', 'energy', 'fixed', 'fixed_energy', 'variable'}
+NATIVE_BASE = {name: {**BASE[name], **USD_REFERENCE[name]} for name in NAMES}
+
+def to_eur(name, values, fx):
+    """Convert only source-currency USD fields, once, without mutating inputs."""
+    if not math.isfinite(fx) or fx <= 0:
+        raise ValueError('Exchange rate must be finite and positive (USD/EUR).')
+    return {key: value/fx if key in USD_REFERENCE[name] else value
+            for key, value in values.items()}
+
+def native_unit(name, key, unit):
+    return unit.replace('€', 'USD') if key in USD_REFERENCE[name] else unit
+
 def calculate(p, g):
     """EUR, MWh; t=0 commercial operation date; annual end-of-year accounting."""
     eta, dod = p['rte']/100, p['dod']/100
@@ -149,7 +168,7 @@ def provenance(key, name=None):
     is_h = name == NAMES[2]
     if name is None:
         if key in ('wacc','inflation','grid_growth'):
-            return 'Literature scenario', F+', p. 7, Table 1. Not a current market estimate.'
+            return 'Literature scenario', F+', p. 7, Table 1. '+('Grid fee escalation is an assumption in the paper. ' if key=='grid_growth' else '')+'Not a current market estimate.'
         if key=='price':
             return 'Official market statistic', f'[Bundesnetzagentur / SMARD, 2025 annual review]({SMARD}). 89.32 €/MWh day-ahead mean, not a storage-specific purchase price.'
         if key=='grid':
@@ -160,20 +179,75 @@ def provenance(key, name=None):
         if name==NAMES[1] and key=='variable': return 'Literature simplification',A+', p. 17, Table 13: variable O&M neglected.'
         note=A+', pp. 16–17, Tables 12–13.'
         if key in ('power','energy','fixed','variable'):
-            note+=f' USD converted at 1.13 USD/EUR (rounded [ECB rate]({ECB})); energy cost basis mapped to nominal discharge-equivalent capacity, pending validation.'
+            note+=f' USD input converted using the active USD/EUR rate (2025 default: 1.1300, [ECB]({ECB})). Energy cost basis mapped to nominal discharge-equivalent capacity, pending validation.'
         return 'Literature estimate / conversion',note
     if is_h and key in ('rte','life','power','energy','fixed','fixed_energy','charge_share'):
         note=H+', Hydrogen-charger / Hydrogen-discharger / Hydrogen-store rows; Viswanathan (2022), pp. 111, 113 (PDF pp. 133, 135).'
-        extra={'rte':' 0.6963 × 0.4869 (conversion only).','life':' 30-year system-level proxy; separate component lives not implemented.', 'power':' (1,038,257.3947 + 1,034,058.8665) / 1000; assumed electrical nameplate basis, pending validation.', 'energy':' 6.01 / 0.4869; discharge-equivalent mapping.', 'fixed':' (1,038,257.3947 × 0.005473 + 1,034,058.8665 × 0.005307) / 1000; underlying FOM labelled guesstimates in dataset.', 'fixed_energy':' (6.01 / 0.4869) × 0.0043; underlying FOM derived estimate.', 'charge_share':' Charging CAPEX / total power CAPEX; same share assumed for fixed power OPEX.'}
+        extra={'rte':' 0.6963 × 0.4869 (conversion only; separate holding-loss treatment is a modelling assumption).','life':' All three rows specify 30 years; used as a single system-level lifetime; component replacements not separately modelled.', 'power':' (1,038,257.3947 + 1,034,058.8665) / 1000; assumed electrical nameplate basis, pending validation.', 'energy':' 6.01 / 0.4869; discharge-equivalent mapping.', 'fixed':' (1,038,257.3947 × 0.005473 + 1,034,058.8665 × 0.005307) / 1000; underlying FOM labelled guesstimates in dataset.', 'fixed_energy':' (6.01 / 0.4869) × 0.0043; underlying FOM derived estimate.', 'charge_share':' Charging CAPEX / total power CAPEX; same share assumed for fixed power OPEX.'}
         return 'Dataset estimate / model mapping',note+extra[key]
     if key=='cycle_life' and name==NAMES[0]: return 'Historical literature proxy',J+', p. 1598, Table 3: 7,000 cycles at 80% DoD; not updated to 2026.'
     if key=='self_discharge':
         original={NAMES[0]:'1% per 30-day month, Table 3',NAMES[1]:'0.013% per day, Table 1',NAMES[2]:'0.017% per day, Table 5'}[name]
-        return 'Historical literature proxy',J+', pp. 1597–1598: '+original+'; converted geometrically to hourly rate.'
+        return 'Historical literature proxy',J+', pp. 1597–1598: '+original+'; converted geometrically to hourly rate. '+('Transferred from the PtG system to the cavern scenario; not cavern-specific measurement.' if is_h else '')
     if key=='degradation' and name==NAMES[0]: return 'Derived assumption',S+', p. 95, motivates capacity fade; own 80% retention after 15 years gives 100 × (1 − 0.8^(1/15)). Not a measured annual rate.'
     if key=='dod' and is_h: return 'Transferred assumption',A+', p. 17, Table 13: generic hydrogen DoD transferred to cavern scenario; not cavern-specific evidence.'
     notes={'build':'Illustrative construction period; not site-specific evidence.', 'cycle_life':'20,000 cycle scenario for hydro; 0 for hydrogen disables cycle-life constraint, not infinite physical life.', 'degradation':'Zero capacity fade is a model exclusion.', 'ratio':'Equal rated charging and discharge power (scenario).', 'replace':'100% of initial investment at replacement, full capacity restoration; not component-specific evidence.', 'residual':'Zero terminal value scenario, not a valuation.', 'charge_share':'50% of reference power CAPEX and fixed OPEX attributed to charging; common allocation assumed.', 'variable':'No separate variable OPEX included; unverified placeholder.'}
     return 'Own scenario assumption',notes.get(key,'Own scenario assumption; requires validation.')
+
+# Original value/unit register: records the actual data behind the existing baseline.
+# Direct USD and EUR fields keep the native input currency; transformations are documented.
+ORIGINAL_OVERRIDES = {
+    (NAMES[0], 'rte'): ('0.86', 'fraction'),
+    (NAMES[1], 'rte'): ('0.80', 'fraction'),
+    (NAMES[0], 'dod'): ('0.80', 'fraction'),
+    (NAMES[1], 'dod'): ('0.90', 'fraction'),
+    (NAMES[2], 'dod'): ('0.95 (generic hydrogen)', 'fraction'),
+    (NAMES[0], 'self_discharge'): ('1', '%/month (30 days assumed)'),
+    (NAMES[1], 'self_discharge'): ('0.013', '%/day'),
+    (NAMES[2], 'self_discharge'): ('0.017', '%/day'),
+    (NAMES[0], 'degradation'): ('80% after 15 years (own assumption)', 'retained fraction / years'),
+    (NAMES[2], 'rte'): ('0.6963 × 0.4869', 'fractions'),
+    (NAMES[2], 'power'): ('1,038,257.3947 + 1,034,058.8665', 'EUR/MW (electrical basis assumed)'),
+    (NAMES[2], 'energy'): ('6,010', 'EUR/MWh H2; divide by efficiency and 1,000'),
+    (NAMES[2], 'fixed'): ('1,038,257.3947 × 0.5473%; 1,034,058.8665 × 0.5307%', 'EUR/MW and %/year'),
+    (NAMES[2], 'fixed_energy'): ('6,010 × 0.43% / 0.4869', 'EUR/MWh H2 and %/year'),
+    (NAMES[2], 'charge_share'): ('1,038,257.3947 / 2,072,316.2612', 'ratio of EUR/MW costs'),
+    (NAMES[1], 'variable'): ('Not reported; neglected', 'USD/MWh (table heading)'),
+}
+
+def original_reference(name, k, unit):
+    status, note = provenance(k, name)
+    if (name, k) in ORIGINAL_OVERRIDES:
+        original, original_unit = ORIGINAL_OVERRIDES[name, k]
+    elif status in ('Own scenario assumption', 'Model exclusion'):
+        original, original_unit = 'No external numerical source', '—'
+    else:
+        original = num(GENERAL[k] if name is None else NATIVE_BASE[name][k])
+        original_unit = unit if name is None else native_unit(name, k, unit)
+    return original, original_unit, status, note
+
+def source_register(fx=FX, native=None, general=None):
+    native = NATIVE_BASE if native is None else native
+    general = GENERAL if general is None else general
+    records = []
+    for scope, fields, names in [('Technical', TECH_FIELDS, NAMES), ('Economic', COST_FIELDS, NAMES), ('General', GEN_FIELDS, [None])]:
+        for k, sym, label, unit, *_, method in fields:
+            for name in names:
+                original, original_unit, status, note = original_reference(name,k,unit)
+                reference = GENERAL[k] if name is None else NATIVE_BASE[name][k]
+                current = general[k] if name is None else native[name][k]
+                converted = name is not None and k in USD_REFERENCE[name]
+                records.append({'Group':scope, 'Technology':name or 'Common', 'Symbol':sym, 'Parameter':label,
+                    'Source value':original,'Source unit':original_unit,'Data status':status,'Value source and transformation':note,
+                    'Methodological source':method,'Reference editable value':reference,'Editable unit':unit if name is None else native_unit(name,k,unit),
+                    'Current editable value':current,'FX applied':converted,'FX USD/EUR':fx if converted else '',
+                    'Effective model value':current/fx if converted else current,'Model unit':unit,'Input changed':current!=reference})
+    records.append({'Group':'Data preparation','Technology':'Common','Symbol':'FX','Parameter':'Exchange rate',
+        'Source value':'1.1300','Source unit':'USD/EUR','Data status':'Official annual average',
+        'Value source and transformation':f'ECB EXR.A.USD.EUR.SP00.A, 2025: {ECB}',
+        'Methodological source':'Currency normalization, USD / FX = EUR','Reference editable value':FX,'Editable unit':'USD/EUR',
+        'Current editable value':fx,'FX applied':False,'FX USD/EUR':fx,'Effective model value':fx,'Model unit':'USD/EUR','Input changed':fx!=FX})
+    return records
 
 # 5. Calculation audit helpers (display only; same calculation engine as above)
 def num(x):
@@ -185,15 +259,18 @@ def step(st, title, formula, substituted):
     st.latex(formula)
     st.latex(substituted)
 
-def calculation_details(st, pd, name, p, g, result):
+def calculation_details(st, pd, name, p, g, result, fx=FX, native=None):
     n=num; z=result
     r,pi,eg = [g[x]/100 for x in ('wacc','inflation','grid_growth')]
     eta,dod,a,k,delta,sigma,q,s = [p[x]/100 if x!='ratio' else p[x] for x in ('rte','dod','charge_share','ratio','degradation','self_discharge','replace','residual')]
     P,d,N,T,h = [g[x] for x in ('power','duration','cycles','years','hold')]
     st.caption('All equations below use the active input values, not hard-coded baseline results. Display values are rounded; calculations retain full numerical precision.')
     st.markdown('#### Active input values')
+    st.caption(f'Exchange rate: {fx:.4f} USD per EUR. EUR values below are calculated from the native inputs; no conversion is applied to EUR-based data.')
+    if native is not None and USD_REFERENCE[name]:
+        st.dataframe(pd.DataFrame([{'Parameter':k,'Native USD value':native[k],'FX (USD/EUR)':fx,'Converted EUR value':p[k]} for k in USD_REFERENCE[name]]),hide_index=True,width='stretch')
     records=[]
-    for scope,fields,values,base in [('Technical',TECH_FIELDS,p,BASE[name]),('Economic',COST_FIELDS,p,BASE[name]),('General',GEN_FIELDS,g,GENERAL)]:
+    for scope,fields,values,base in [('Technical',TECH_FIELDS,p,to_eur(name,NATIVE_BASE[name],fx)),('Economic',COST_FIELDS,p,to_eur(name,NATIVE_BASE[name],fx)),('General',GEN_FIELDS,g,GENERAL)]:
         for key,sym,label,unit,*_ in fields:
             records.append({'Group':scope,'Parameter':label,'Value':values[key],'Unit':unit,'Status':'Reference value' if values[key]==base[key] else 'User-defined'})
     st.dataframe(pd.DataFrame(records),hide_index=True,width='stretch')
@@ -258,29 +335,32 @@ def main():
     st.set_page_config(page_title='SERTS Assignment | LCOS Model',layout='wide')
     st.title('SERTS Assignment')
     st.markdown('### A Techno-Economic Comparison for the Levelized Cost of Storage of Lithium-Ion Batteries, Pumped Hydro, and Hydrogen Storage for Grid Balancing')
-    st.caption('Analytical model · Chapter 2 equations · Version 3')
-    def key(name,k): return 'v3_'+name+'_'+k
+    st.caption('Analytical model · Chapter 2 equations · Version 4 · source currency inputs')
+    def key(name,k): return 'v4_'+name+'_'+k
     for name in NAMES:
-        for k,v in BASE[name].items(): st.session_state.setdefault(key(name,k),v)
+        for k,v in NATIVE_BASE[name].items(): st.session_state.setdefault(key(name,k),v)
     for k,v in GENERAL.items(): st.session_state.setdefault(key('common',k),v)
+    st.session_state.setdefault('v4_fx', FX)
     def reset():
         for name in NAMES:
-            for k,v in BASE[name].items(): st.session_state[key(name,k)]=v
+            for k,v in NATIVE_BASE[name].items(): st.session_state[key(name,k)]=v
         for k,v in GENERAL.items(): st.session_state[key('common',k)]=v
+        st.session_state['v4_fx']=FX
     # Tabs keep widgets mounted so edits persist and results use the same state.
     overview, method, inputs=st.tabs(['Overview','Methodology','Input Parameters'])
     colors=dict(zip(NAMES,['#29866c','#3977be','#bf8030']))
-    def render_inputs(fields, names):
+    def render_inputs(fields, names, show_currency=False):
         cols=st.columns([.65,2.1,1.05]+[1.4]*len(names))
         for c,lab in zip(cols,['Symbol','Parameter','Unit']+['Value' if name=='common' else name for name in names]): c.markdown('**'+lab+'**')
         for k,sym,label,unit,low,high,inc,desc,source in fields:
             cols=st.columns([.65,2.1,1.05]+[1.4]*len(names))
-            cols[0].markdown('$'+sym+'$'); cols[1].write(label); cols[2].write(unit)
+            cols[0].markdown('$'+sym+'$'); cols[1].write(label); cols[2].write('See cell' if show_currency and k in MONETARY_KEYS else unit)
             for c,name in zip(cols[3:],names):
                 c.number_input(f'{name}: {label}',min_value=low,max_value=high,step=inc,key=key(name,k),label_visibility='collapsed',help=desc,format='%d' if isinstance(inc,int) else ('%.10f' if k=='self_discharge' else '%.6f' if k=='degradation' else '%.4f'))
+                if show_currency and k in MONETARY_KEYS: c.caption(native_unit(name,k,unit))
     with inputs:
         st.header('Input Parameters')
-        st.caption('Same 8 technical, 8 economic and 10 general input definitions as Chapter 2. Monetary inputs are in EUR. Rates are entered in percent.')
+        st.caption('Same 26 LCOS inputs as Chapter 2 plus one exchange-rate input for data preparation. Costs are entered in their indicated source currencies and converted to EUR before calculation. Rates are entered in percent.')
         st.button('Reset all inputs to reference values',on_click=reset)
         st.markdown(f'**Reference datasets:** {A}, pp. 16–17, Tables 12–13 (Li-ion and pumped hydro); {H} (hydrogen cavern system); [Bundesnetzagentur 2025 market data]({SMARD}).')
         st.warning('Preliminary literature-based reference scenario. Some values are historical proxies or own assumptions. Source details and conversions are listed below; these are not verified German project quotations.')
@@ -288,9 +368,14 @@ def main():
         st.caption('Physical and operational characteristics of each storage technology.')
         render_inputs(TECH_FIELDS,NAMES)
         st.subheader('2. Economic parameters')
-        st.caption('Technology-specific investment and operating costs.')
-        render_inputs(COST_FIELDS,NAMES)
-        p={name:{k:st.session_state[key(name,k)] for k in BASE[name]} for name in NAMES}
+        st.caption('Technology-specific costs. USD cells remain in USD even when the exchange rate changes; other cells are in EUR.')
+        fx=st.number_input('Exchange rate (FX) — USD per 1 EUR',min_value=0.01,max_value=100.0,step=.01,format='%.4f',key='v4_fx',help='2025 annual ECB reference average: 1.1300 USD/EUR. Changing this value affects USD-based cells only.')
+        st.caption(f'[ECB annual reference rate, 2025]({ECB}) · USD / FX = EUR. Current: 1 USD = {1/fx:.6f} EUR. This is a scenario input, not a live quote.')
+        render_inputs(COST_FIELDS,NAMES,show_currency=True)
+        native={name:{k:st.session_state[key(name,k)] for k in NATIVE_BASE[name]} for name in NAMES}
+        p={name:to_eur(name,native[name],fx) for name in NAMES}
+        st.markdown('**Effective cost inputs used by the LCOS model (EUR)**')
+        st.dataframe(pd.DataFrame([{'Parameter':f[2],'Unit':f[3],**{name:p[name][f[0]] for name in NAMES}} for f in COST_FIELDS if f[0] in MONETARY_KEYS]),hide_index=True,width='stretch')
         st.subheader('3. Visual comparison of technology parameters')
         fields={f[2]:f for f in TECH_FIELDS+COST_FIELDS}
         selected=st.multiselect('Select parameters to compare',list(fields),default=['Round-trip efficiency','Energy-specific CAPEX'])
@@ -310,16 +395,23 @@ def main():
                 for k,sym,label,unit,*_,source in fs:
                     st.markdown(f'**${sym}$ — {label} ({unit})**  \nMethod: {source}')
                     for name in ns:
-                        base=GENERAL[k] if name is None else BASE[name][k]; current=g[k] if name is None else p[name][k]
-                        status,note=provenance(k,name)
-                        st.markdown(f'**{name or "Common"} — {num(base)}** ({status}): {note}'+(' **Current value modified.**' if current!=base else ''))
+                        base=GENERAL[k] if name is None else NATIVE_BASE[name][k]; current=g[k] if name is None else native[name][k]
+                        original, original_unit, status, note=original_reference(name,k,unit)
+                        st.markdown(f'**{name or "Common"} — original: {original} {original_unit}** ({status}): {note}')
+                        effective=g[k] if name is None else p[name][k]
+                        st.caption(f'Editable reference: {num(base)} {unit if name is None else native_unit(name,k,unit)}; effective model input: {num(effective)} {unit}'+(' · Native input modified.' if current!=base else '')+(' · FX modified.' if name is not None and k in USD_REFERENCE[name] and fx!=FX else ''))
+        st.download_button('Download full parameter source register (CSV)',pd.DataFrame(source_register(fx,native,g)).to_csv(index=False),'parameter_source_register.csv','text/csv')
         st.download_button('Download technology inputs (CSV)',pd.DataFrame([{'Technology':name,**p[name]} for name in NAMES]).to_csv(index=False),'technology_inputs.csv','text/csv')
-        st.download_button('Download general assumptions (CSV)',pd.DataFrame([g]).to_csv(index=False),'general_assumptions.csv','text/csv')
+        st.download_button('Download source-currency inputs (CSV)',pd.DataFrame([{'Technology':name,'Parameter':f[2],'Native value':native[name][f[0]],'Native unit':native_unit(name,f[0],f[3]),'Effective value':p[name][f[0]],'Model unit':f[3],'FX USD/EUR':fx} for name in NAMES for f in TECH_FIELDS+COST_FIELDS]).to_csv(index=False),'source_currency_inputs.csv','text/csv')
+        st.download_button('Download general assumptions (CSV)',pd.DataFrame([{**g,'FX_USD_per_EUR':fx}]).to_csv(index=False),'general_assumptions.csv','text/csv')
     with method:
         st.header('Methodology')
         st.write('LCOS is the ratio of discounted lifetime costs to discounted lifetime discharged electrical energy. The model combines Friedel et al. (2026) with replacement investments and residual values from Jülch (2016), and simplified ageing inspired by Schmidt et al. (2019).')
         st.latex(MAIN_EQ)
         st.markdown(f'**Main references:** {F}, pp. 5–6, Eqs. (2)–(6); {J}, pp. 1596–1597, Eqs. (1)–(7); {S}, pp. 95–97. This is an own methodological adaptation, not a verbatim reproduction.')
+        st.subheader('Currency normalization (before LCOS calculation)')
+        st.latex(r'c_{EUR}=c_{USD}/FX')
+        st.caption(f'FX = USD per EUR. Default 1.1300 (2025 annual average, [ECB]({ECB})). Only USD-denominated inputs are converted. Currency conversion does not harmonize historical price years. The 26 LCOS parameters and all Chapter 2 equations remain unchanged.')
         st.subheader('Input definitions — Sections 2.3–2.5')
         for title,fields in [('Technical parameters',TECH_FIELDS),('Economic parameters',COST_FIELDS),('General model assumptions',GEN_FIELDS)]:
             with st.expander(title):
@@ -331,7 +423,7 @@ def main():
         cols=st.columns([.9,1.5,.65,3.8,1.55])
         for c,l in zip(cols,['Symbol','Variable','Unit','Formula','Direct input parameters']): c.markdown('**'+l+'**')
         for sym,label,unit,equations,direct in EQ_ROWS:
-            cols=st.columns([.9,1.5,.65,3.8,1.55]); cols[0].markdown('$'+sym+'$'); cols[1].write(label); cols[2].write(unit)
+            cols=st.columns([.9,1.5,.65,3.8,1.55]); cols[0].markdown('$'+sym+'$'); cols[1].write(label); cols[2].write('See cell' if show_currency and k in MONETARY_KEYS else unit)
             for eq in equations: cols[3].latex(eq)
             if sym=='E_{out,t}': cols[3].caption('If cycle lifetime is disabled: L = calendar lifetime.')
             cols[4].markdown('$'+direct+'$'); st.divider()
@@ -344,7 +436,7 @@ def main():
             st.write('Electricity-to-electricity comparison at equal initial usable discharge-equivalent capacity and rated discharge power. The energy capacity cost basis is assumed consistent with nominal discharge-equivalent capacity; literature mappings require validation. All initial CAPEX is assumed paid at construction start. The model restores full capacity at replacement, uses a single system-level lifetime, omits independent cycle-induced degradation and uses an assumed terminal recovery share. All three technologies must meet the specified common cycle target; later capacity fade reduces annual energy delivered. A lower LCOS does not automatically imply a higher grid-balancing contribution. This version does not simulate hourly German grid dispatch, frequency control or reserve markets. No live market-data download is required.')
     with overview:
         st.header('Overview')
-        st.caption(f'Common scenario: {g["power"]:g} MW · {g["duration"]:g} h · {g["cycles"]:g} cycles/year · {g["years"]} years · WACC {g["wacc"]:g}%')
+        st.caption(f'Common scenario: {g["power"]:g} MW · {g["duration"]:g} h · {g["cycles"]:g} cycles/year · {g["years"]} years · WACC {g["wacc"]:g}% · FX {fx:.4f} USD/EUR')
         st.warning('Analytical reference scenario — not yet a validated German grid-balancing result.')
         results={name:calculate(p[name],g) for name in NAMES}
         for c,name in zip(st.columns(3),NAMES):
@@ -359,8 +451,8 @@ def main():
         st.write('Expand a technology to inspect every calculation, including numeric substitutions, year-by-year costs and energy flows, lifetime discounting and the final LCOS.')
         for name,z in results.items():
             with st.expander(f'{name} — full calculation'+(' (infeasible)' if z['lcos'] is None else f' · {z["lcos"]:,.2f} €/MWh')):
-                calculation_details(st,pd,name,p[name],g,z)
-        summary=pd.DataFrame([{'Technology':name,'LCOS (EUR/MWh)':z['lcos'],'Usable capacity (MWh)':z['usable'],'Nominal equivalent (MWh)':z['nominal'],'Charging power (MW)':z['charge_power'],'Maximum annual cycles':z['max_cycles'],'Year 1 output (MWh)':z.get('annual_output'),'Status':z.get('reason','Feasible')} for name,z in results.items()])
+                calculation_details(st,pd,name,p[name],g,z,fx,native[name])
+        summary=pd.DataFrame([{'Technology':name,'LCOS (EUR/MWh)':z['lcos'],'Usable capacity (MWh)':z['usable'],'Nominal equivalent (MWh)':z['nominal'],'Charging power (MW)':z['charge_power'],'Maximum annual cycles':z['max_cycles'],'Year 1 output (MWh)':z.get('annual_output'),'FX USD/EUR':fx,'Status':z.get('reason','Feasible')} for name,z in results.items()])
         st.download_button('Download LCOS results (CSV)',summary.to_csv(index=False),'lcos_results.csv','text/csv')
 
 if __name__=='__main__':
