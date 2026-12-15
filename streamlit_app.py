@@ -437,7 +437,6 @@ def main():
     with overview:
         st.header('Overview')
         st.caption(f'Common scenario: {g["power"]:g} MW · {g["duration"]:g} h · {g["cycles"]:g} cycles/year · {g["years"]} years · WACC {g["wacc"]:g}% · FX {fx:.4f} USD/EUR')
-        st.warning('Analytical reference scenario — not yet a validated German grid-balancing result.')
         results={name:calculate(p[name],g) for name in NAMES}
         for c,name in zip(st.columns(3),NAMES):
             z=results[name]; c.metric(name,'N/A' if z['lcos'] is None else f'{z["lcos"]:,.2f} €/MWh')
@@ -446,6 +445,60 @@ def main():
         if valid:
             fig=px.bar(pd.DataFrame(valid),x='Technology',y='LCOS (€/MWh)',color='Technology',color_discrete_map=colors,text_auto='.2f')
             fig.update_layout(showlegend=False); st.plotly_chart(fig,width='stretch')
+
+        st.subheader('LCOS breakdown')
+        st.write('The stacked bars show how the LCOS is composed. Use the menu on the right to filter individual cost components.')
+        component_labels = {
+            'Initial_CAPEX': 'Initial CAPEX',
+            'OPEX': 'OPEX',
+            'Charging': 'Charging electricity',
+            'Grid_fees': 'Grid fees',
+            'Replacement': 'Replacement',
+            'Residual': 'Residual value'
+        }
+        breakdown_rows = []
+        for name, z in results.items():
+            if z['lcos'] is None:
+                continue
+            for comp_key, comp_label in component_labels.items():
+                contribution = z['pv'][comp_key] / z['discounted_energy']
+                breakdown_rows.append({
+                    'Technology': name,
+                    'Component': comp_label,
+                    'LCOS contribution (€/MWh)': contribution
+                })
+        if breakdown_rows:
+            breakdown_df = pd.DataFrame(breakdown_rows)
+            all_components = list(component_labels.values())
+            chart_col, menu_col = st.columns([4.5, 1.5])
+            with menu_col:
+                selected_components = st.multiselect(
+                    'Filter components',
+                    all_components,
+                    default=all_components,
+                    key='overview_component_filter'
+                )
+            filtered_breakdown = breakdown_df[breakdown_df['Component'].isin(selected_components)]
+            with chart_col:
+                if filtered_breakdown.empty:
+                    st.info('Please select at least one component.')
+                else:
+                    fig = px.bar(
+                        filtered_breakdown,
+                        x='Technology',
+                        y='LCOS contribution (€/MWh)',
+                        color='Component',
+                        text_auto='.2f',
+                        barmode='stack'
+                    )
+                    fig.update_layout(legend_title_text='Cost component')
+                    st.plotly_chart(fig, width='stretch')
+            st.dataframe(
+                filtered_breakdown.pivot(index='Technology', columns='Component', values='LCOS contribution (€/MWh)').reset_index(),
+                hide_index=True,
+                width='stretch'
+            )
+
         if len(valid)!=len(NAMES): st.info('Only feasible scenarios are plotted. A complete comparison requires all three technologies to be feasible.')
         st.subheader('Detailed calculation')
         st.write('Expand a technology to inspect every calculation, including numeric substitutions, year-by-year costs and energy flows, lifetime discounting and the final LCOS.')
