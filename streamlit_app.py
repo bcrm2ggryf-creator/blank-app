@@ -1,6 +1,6 @@
 """SERTS LCOS model — first transparent analytical version."""
-from copy import deepcopy
 import math
+from decimal import Decimal
 
 # 1. SOURCES AND BASELINE INPUTS
 FRIEDEL = 'https://doi.org/10.1016/j.est.2026.120679'
@@ -10,6 +10,8 @@ PYPSA = 'https://github.com/PyPSA/technology-data/blob/master/outputs/costs_2025
 SMARD = 'https://www.bundesnetzagentur.de/1087156'
 ECB = 'https://data.ecb.europa.eu/data/concepts/united-states-dollar'
 GRID = 'https://www.bundesnetzagentur.de/SharedDocs/Pressemitteilungen/EN/2026/20260527_agnes.html'
+SCHMIDT = 'https://doi.org/10.1016/j.joule.2018.12.008'
+PNNL = 'https://www.pnnl.gov/projects/esgc-cost-performance/lcos-estimates'
 FX = 1.13  # USD per EUR, ECB 2025 annual average
 NAMES = ['Lithium-ion', 'Pumped Hydro', 'Hydrogen (cavern)']
 # Aduama Table 13: nominal energy capacity treated here as discharge-equivalent.
@@ -30,185 +32,336 @@ BASE = {
                    fixed_energy=6.01/.4869*.0043, variable=0.,
                    replace=100., residual=0.)
 }
-GENERAL = dict(power=100., duration=8., cycles=250., years=30, wacc=8.,
+# Additional parameters. A zero cycle-life limit means disabled, not infinite physical life.
+# Retention is compounded from Jülch's original daily/monthly rates.
+BASE[NAMES[0]].update(cycle_life=7000, self_discharge=100*(1-.99**(1/720)),
+                      degradation=100*(1-.8**(1/15)), ratio=1., charge_share=50.)
+BASE[NAMES[1]].update(cycle_life=20000, self_discharge=100*(1-(1-.00013)**(1/24)),
+                      degradation=0., ratio=1., charge_share=50.)
+BASE[NAMES[2]].update(cycle_life=0, self_discharge=100*(1-(1-.00017)**(1/24)),
+                      degradation=0., ratio=1., charge_share=100*1038257.3947/(1038257.3947+1034058.8665))
+GENERAL = dict(hold=2., power=100., duration=8., cycles=250., years=30, wacc=8.,
                inflation=2., price=89.32, grid=0., grid_growth=2.)
-TECH_FIELDS = [
-    ('rte','Round-trip efficiency','%',.01,100.,.1, 'Electrical output divided by charging input; determines charging energy.'),
-    ('dod','Depth of discharge','%',.01,100.,.1, 'Usable share of nominal discharge-equivalent capacity.'),
-    ('life','Technical lifetime / replacement interval','years',1,100,1,'Simplified interval between replacements; not the common project horizon.'),
-    ('build','Construction period','months',0,240,1,'Initial capital is compounded to the commercial operation date.')]
-COST_FIELDS = [
-    ('power','Power CAPEX','EUR/kW',0.,100000.,1.,'Combined charge/discharge equipment per kW of discharge rating, with equal electrical power ratings.'),
-    ('energy','Energy CAPEX','EUR/kWh',0.,100000.,.1,'Per nominal discharge-equivalent kWh before DoD; not per usable kWh.'),
-    ('fixed','Power-related fixed OPEX','EUR/kW/year',0.,10000.,.1,'Annual fixed costs proportional to rated electrical discharge power.'),
-    ('fixed_energy','Capacity-related fixed OPEX','EUR/kWh/year',0.,10000.,.01,'Annual fixed costs proportional to nominal discharge-equivalent capacity.'),
-    ('variable','Variable OPEX','EUR/MWh discharged',0.,10000.,.1,'Operating costs per MWh of electrical output, excluding electricity and grid fees.'),
-    ('replace','Replacement cost share','%',0.,100.,1.,'Percentage of initial CAPEX repeated at each lifetime interval, before the final year.'),
-    ('residual','Terminal residual value share','%',0.,100.,1.,'User-assumed terminal recovery value as percentage of original CAPEX; not a market valuation.')]
-GEN_FIELDS = [
-    ('power','Discharge power','MW',.01,100000.,1.,'Equal charging and discharging electrical nameplate power; common to all technologies.'),
-    ('duration','Usable discharge duration','h',.01,8760.,.5,'Time at rated output; usable energy equals power times duration.'),
-    ('cycles','Equivalent full discharge cycles','cycles/year',0.,8760.,1.,'Requested annual throughput divided by usable electrical output capacity.'),
-    ('years','Common analysis period','years',1,100,1,'Common economic horizon, independent of technology lifetime.'),
-    ('wacc','Nominal discount rate (WACC)','%',0.,50.,.25,'Discounts future cost and energy flows; nominal rate for nominal cash flows.'),
-    ('inflation','OPEX / replacement cost escalation','%/year',-10.,30.,.1,'Inflation proxy applied to operating costs, replacement and terminal recovery.'),
-    ('price','Charging electricity price','EUR/MWh input',-500.,5000.,1.,'Fixed nominal charging price. Default is market-wide 2025 average, not actual storage purchase price.'),
-    ('grid','Charging grid fee','EUR/MWh input',0.,5000.,1.,'Effective volumetric fee scenario, not an automatic statutory tariff.'),
-    ('grid_growth','Grid fee escalation','%/year',-10.,30.,.1,'Annual nominal change of the volumetric grid fee.')]
-
-# 2. CALCULATION — no Streamlit dependency
-
 def calculate(p, g):
-    """All costs in EUR, energy in MWh; t=0 is commercial operation date."""
-    eta = p['rte']/100
-    dod = p['dod']/100
+    """EUR, MWh; t=0 commercial operation date; annual end-of-year accounting."""
+    eta, dod = p['rte']/100, p['dod']/100
     r, pi, esc = (g[k]/100 for k in ('wacc','inflation','grid_growth'))
     P, d, N, T = g['power'], g['duration'], g['cycles'], g['years']
-    # Same requested service, no hidden clipping of cycles.
-    max_cycles = 8760/(d*(1+1/eta))
+    k, a, h = p['ratio'], p['charge_share']/100, g['hold']
+    delta, sigma = p['degradation']/100, p['self_discharge']/100
+    retention = (1-sigma)**h
+    scale = 1-a+a*k
     usable = P*d
     nominal = usable/dod
-    initial = 1000*(P*p['power']+nominal*p['energy'])
+    initial = 1000*(P*p['power']*scale+nominal*p['energy'])
     fv = initial*(1+r)**(p['build']/12)
-    if N > max_cycles+1e-9 or N <= 0:
-        return dict(lcos=None, max_cycles=max_cycles, usable=usable, nominal=nominal,
-                    initial=initial, reason='No energy output' if N<=0 else 'Infeasible annual cycle target')
-    eout = usable*N
-    ein = eout/eta
-    annual_opex = 1000*(P*p['fixed']+nominal*p['fixed_energy']) + eout*p['variable']
+    max_cycles = 8760/(d/(eta*k)+h+d*retention)
+    cycle_interval = math.floor(p['cycle_life']/N) if N>0 and p['cycle_life']>0 else p['life']
+    L = min(p['life'], cycle_interval)
+    common = dict(max_cycles=max_cycles, usable=usable, nominal=nominal, initial=initial,
+                  compounded=fv, retention=retention, interval=L, charge_power=P*k, scale=scale)
+    if N<=0 or N>max_cycles+1e-9 or L<1:
+        reason = 'No energy output' if N<=0 else ('Infeasible annual cycle target' if N>max_cycles+1e-9 else 'Cycle limit requires within-year replacement (not supported)')
+        return dict(**common,lcos=None,reason=reason)
+    fixed = 1000*(P*p['fixed']*scale+nominal*p['fixed_energy'])
     pv = dict(Initial_CAPEX=fv, OPEX=0., Charging=0., Grid_fees=0., Replacement=0., Residual=0.)
     discounted_energy = 0.
     rows = []
     for t in range(1,T+1):
+        age = (t-1)%L
+        fade = (1-delta)**age
+        ein = usable*N*fade/eta
+        eout = usable*N*fade*retention
         disc = (1+r)**t
-        O = annual_opex*(1+pi)**t
+        O = (fixed+eout*p['variable'])*(1+pi)**t
         C = ein*g['price']
         G = ein*g['grid']*(1+esc)**t
-        I = initial*p['replace']/100*(1+pi)**t if t<T and t%p['life']==0 else 0.
+        I = initial*p['replace']/100*(1+pi)**t if t<T and t%L==0 else 0.
         R = initial*p['residual']/100*(1+pi)**t if t==T else 0.
-        for k,v in [('OPEX',O),('Charging',C),('Grid_fees',G),('Replacement',I),('Residual',-R)]:
-            pv[k]+=v/disc
+        for name,value in [('OPEX',O),('Charging',C),('Grid_fees',G),('Replacement',I),('Residual',-R)]:
+            pv[name]+=value/disc
         discounted_energy += eout/disc
-        rows.append(dict(Year=t, OPEX=O, Charging=C, Grid_fees=G, Replacement=I,
-                         Residual=R, Net_discounted_cost=(O+C+G+I-R)/disc,
-                         Discharged_MWh=eout, Discounted_MWh=eout/disc))
-    return dict(lcos=sum(pv.values())/discounted_energy, max_cycles=max_cycles,
-                usable=usable, nominal=nominal, initial=initial, compounded=fv,
-                annual_output=eout, annual_input=ein, annual_opex=annual_opex,
-                discounted_energy=discounted_energy, pv=pv, rows=rows,
-                utilization=100*N*d/8760)
+        rows.append(dict(Year=t, Age_at_start=age, Capacity_factor=fade, OPEX=O, Charging=C, Grid_fees=G, Replacement=I,
+                         Residual=R, Discount_divisor=disc, PV_OPEX=O/disc, PV_Charging=C/disc, PV_Grid_fees=G/disc, PV_Replacement=I/disc, PV_Residual=R/disc, Net_discounted_cost=(O+C+G+I-R)/disc,
+                         Charged_MWh=ein, Discharged_MWh=eout, Discounted_MWh=eout/disc))
+    return dict(**common,lcos=sum(pv.values())/discounted_energy,
+                annual_output=rows[0]['Discharged_MWh'],annual_input=rows[0]['Charged_MWh'],
+                annual_opex=rows[0]['OPEX'],fixed_opex=fixed,
+                discounted_energy=discounted_energy,pv=pv,rows=rows,
+                utilization=100*rows[0]['Discharged_MWh']/P/8760)
 
-# 3. USER INTERFACE
+# 3. PARAMETER DEFINITIONS — Chapter 2.3–2.5, in the same order as the paper.
+# key, LaTeX symbol, name, unit, min, max, step, description, methodological source
+F = f'[Friedel et al. (2026)]({FRIEDEL})'
+J = f'[Jülch (2016)]({JUELCH})'
+S = f'[Schmidt et al. (2019)]({SCHMIDT})'
+A = f'[Aduama et al. (2026)]({ADUAMA})'
+H = f'[PyPSA costs_2025.csv]({PYPSA})'
+M = '[Migliari et al. (2025)](https://doi.org/10.3390/en18143602)'
+TECH_FIELDS = [
+ ('rte',r'\eta_{RT}','Round-trip efficiency','%',.01,100.,.1,'Combined charging and discharging efficiency, excluding separately modelled holding losses.', F+', p. 5, Eq. (2)'),
+ ('life',r'L_{cal}','Calendar lifetime','Years',1,100,1,'Maximum calendar age before replacement.',J+', p. 1598, Table 3'),
+ ('cycle_life',r'L_{cyc}','Cycle lifetime','Cycles',0,10000000,100,'Maximum full cycles at the specified DoD; 0 disables the constraint.',J+', p. 1598, Table 3; '+S+', p. 95'),
+ ('dod','DoD','Depth of discharge','%',.01,100.,.1,'Usable fraction of nominal discharge-equivalent capacity.',J+', p. 1597, Eq. (3); '+F+', p. 7, Table 1'),
+ ('self_discharge',r'\sigma','Self-discharge rate','%/h',0.,10.,.0001,'Hourly energy loss during holding, separate from conversion losses.',J+', pp. 1597–1598, Tables 1, 3, 5; '+S+', p. 97'),
+ ('degradation',r'\delta','Degradation rate','%/year',0.,50.,.01,'Annual capacity reduction; applied from the start of each subsequent year.',S+', pp. 95–97; geometric annual adaptation'),
+ ('build','CP','Construction period','Months',0,240,1,'Time required to construct the facility.',F+', p. 5, Eq. (3)'),
+ ('ratio','k','Charge-to-discharge power ratio','–',.01,20.,.05,'Rated charging power divided by discharge power.',J+', p. 1599, Table 6'),
+]
+COST_FIELDS = [
+ ('power','c_P','Power-specific CAPEX','€/kW',0.,100000.,1.,'Combined charging and discharging power cost per kW at a reference power ratio of 1.',J+', pp. 1598–1599, Table 6; '+S+', p. 96'),
+ ('energy','c_E','Energy-specific CAPEX','€/kWh',0.,100000.,.1,'Investment cost per nominal discharge-equivalent kWh.',J+', pp. 1598–1599, Table 6; '+S+', p. 96'),
+ ('fixed','f_P','Power-related fixed OPEX','€/kW/year',0.,10000.,.1,'Annual fixed OPEX per kW at a reference power ratio of 1.',J+', p. 1599, Table 7'),
+ ('fixed_energy','f_E','Capacity-related fixed OPEX','€/kWh/year',0.,10000.,.01,'Annual fixed operating cost related to nominal capacity.',M+', p. 7, Table 1; adapted to nominal capacity'),
+ ('variable','v','Variable OPEX','€/MWh',0.,10000.,.1,'Operating cost per MWh discharged.',J+', p. 1599, Table 7'),
+ ('replace','q','Replacement cost share','%',0.,100.,1.,'Share of initial CAPEX paid at replacement.',J+', p. 1597, Eq. (2); share is own assumption'),
+ ('residual','s','Residual value share','%',0.,100.,1.,'Terminal recovery value as a share of initial CAPEX.',J+', p. 1597, Eq. (2); share is own assumption'),
+ ('charge_share','a','Charging equipment cost share','%',0.,100.,1.,'Share of reference power CAPEX and fixed OPEX allocated to charging; a common share is assumed.',J+', pp. 1598–1599, Table 6; allocation is own assumption'),
+]
+GEN_FIELDS = [
+ ('power','P','Reference discharge power','MW',.01,100000.,1.,'Rated electrical discharge power.',F+', p. 6, Eq. (4)'),
+ ('duration','d','Storage duration','h',.01,8760.,.5,'Initial discharge duration at rated power before holding losses.',F+', p. 6, Eq. (5)'),
+ ('cycles','N','Annual full cycles','Cycles/year',0.,8760.,1.,'Annual full cycles of available capacity before holding losses.',F+', p. 6, Eq. (5); '+J+', p. 1597, Eq. (5)'),
+ ('hold','h','Holding time','h',0.,8760.,.5,'Time between charging and discharging.',S+', p. 97; fixed holding time is own adaptation'),
+ ('price','c_{el}','Charging electricity price','€/MWh',-500.,5000.,1.,'Fixed nominal purchase price per MWh of charging electricity.',F+', pp. 5, 7, Eq. (2), Table 3'),
+ ('wacc','r','Discount rate (WACC)','%',0.,50.,.25,'Nominal rate for discounting future flows.',F+', pp. 5, 7, Eq. (2), Table 1'),
+ ('inflation',r'\pi','Inflation rate','%/year',-10.,30.,.1,'Annual escalation of OPEX, replacement and terminal recovery.',F+', pp. 5, 7, Eq. (2), Table 1; extension to replacement/recovery is own assumption'),
+ ('grid','g_0','Grid fees','€/MWh',0.,5000.,1.,'Effective volumetric network fee per MWh charged; scenario-specific.',F+', pp. 5, 7, Eq. (2), Table 3'),
+ ('grid_growth','e_g','Grid fee escalation rate','%/year',-10.,30.,.1,'Annual nominal change in grid fees.',F+', pp. 5–7, Eq. (2), Table 1'),
+ ('years','T','Analysis period','Years',1,100,1,'Common economic evaluation period.',F+', p. 6, Section 3.2'),
+]
+MAIN_EQ = r'\mathrm{LCOS}=\frac{FV(CAPEX)+\sum_{t=1}^{T}\frac{O_t+C_t+G_t+I_{rep,t}-R_t}{(1+r)^t}}{\sum_{t=1}^{T}\frac{E_{out,t}}{(1+r)^t}}'
+# One row per calculated term of the main LCOS equation, as in Chapter 2.6.
+# Supporting variables are defined only once. The last column lists direct inputs.
+EQ_ROWS = [
+ ('FV(CAPEX)','Future value of CAPEX','€', [r'E_u=P\cdot d',r'E_n=\frac{E_u}{DoD}',r'm=1-a+ak',r'CAPEX=1000(c_P Pm+c_E E_n)',r'FV(CAPEX)=CAPEX(1+r)^{CP/12}'],r'P,d,DoD,a,k,c_P,c_E,r,CP'),
+ ('E_{out,t}','Annual discharged energy','MWh',[r'L=\min(L_{cal},\lfloor L_{cyc}/N\rfloor)',r'A_t=(t-1)\bmod L',r'F_t=(1-\delta)^{A_t}',r'S=(1-\sigma)^h',r'E_{out,t}=E_uNF_tS'],r'L_{cal},L_{cyc},N,\delta,\sigma,h'),
+ ('O_t','Annual OPEX','€',[r'O_{fixed}=1000(f_P Pm+f_E E_n)',r'O_t=(O_{fixed}+vE_{out,t})(1+\pi)^t'],r'f_P,f_E,P,v,\pi'),
+ ('C_t','Charging electricity costs','€',[r'E_{in,t}=\frac{E_uNF_t}{\eta_{RT}}',r'C_t=E_{in,t}c_{el}'],r'N,\eta_{RT},c_{el}'),
+ ('G_t','Grid fee costs','€',[r'G_t=E_{in,t}g_0(1+e_g)^t'],r'g_0,e_g'),
+ ('I_{rep,t}','Replacement investment','€',[r'I_{rep,t}=q\,CAPEX(1+\pi)^t',r'\text{if }t<T\text{ and }t\bmod L=0;\ 0\text{ otherwise}'],r'q,\pi,T'),
+ ('R_t','Residual value','€',[r'R_t=s\,CAPEX(1+\pi)^T',r'\text{if }t=T;\ 0\text{ otherwise}'],r's,\pi,T'),
+]
+
+# 4. Source register: starting values and methodological origins are separate.
+# The starting dataset is preserved from v2 so that previous results are reproducible.
+def provenance(key, name=None):
+    is_h = name == NAMES[2]
+    if name is None:
+        if key in ('wacc','inflation','grid_growth'):
+            return 'Literature scenario', F+', p. 7, Table 1. Not a current market estimate.'
+        if key=='price':
+            return 'Official market statistic', f'[Bundesnetzagentur / SMARD, 2025 annual review]({SMARD}). 89.32 €/MWh day-ahead mean, not a storage-specific purchase price.'
+        if key=='grid':
+            return 'Own scenario assumption', f'Zero-fee scenario. {F}, p. 7, Table 3, uses 57 €/MWh for Germany based on older data. [Regulatory context]({GRID}); eligibility not assessed.'
+        return 'Own scenario assumption','Analytical reference scenario; not measured German dispatch.'
+    if key in ('rte','life','dod','power','energy','fixed','variable','fixed_energy') and not is_h:
+        if key=='fixed_energy': return 'Model exclusion','No separate capacity-related fixed OPEX included; not a measured zero.'
+        if name==NAMES[1] and key=='variable': return 'Literature simplification',A+', p. 17, Table 13: variable O&M neglected.'
+        note=A+', pp. 16–17, Tables 12–13.'
+        if key in ('power','energy','fixed','variable'):
+            note+=f' USD converted at 1.13 USD/EUR (rounded [ECB rate]({ECB})); energy cost basis mapped to nominal discharge-equivalent capacity, pending validation.'
+        return 'Literature estimate / conversion',note
+    if is_h and key in ('rte','life','power','energy','fixed','fixed_energy','charge_share'):
+        note=H+', Hydrogen-charger / Hydrogen-discharger / Hydrogen-store rows; Viswanathan (2022), pp. 111, 113 (PDF pp. 133, 135).'
+        extra={'rte':' 0.6963 × 0.4869 (conversion only).','life':' 30-year system-level proxy; separate component lives not implemented.', 'power':' (1,038,257.3947 + 1,034,058.8665) / 1000; assumed electrical nameplate basis, pending validation.', 'energy':' 6.01 / 0.4869; discharge-equivalent mapping.', 'fixed':' (1,038,257.3947 × 0.005473 + 1,034,058.8665 × 0.005307) / 1000; underlying FOM labelled guesstimates in dataset.', 'fixed_energy':' (6.01 / 0.4869) × 0.0043; underlying FOM derived estimate.', 'charge_share':' Charging CAPEX / total power CAPEX; same share assumed for fixed power OPEX.'}
+        return 'Dataset estimate / model mapping',note+extra[key]
+    if key=='cycle_life' and name==NAMES[0]: return 'Historical literature proxy',J+', p. 1598, Table 3: 7,000 cycles at 80% DoD; not updated to 2026.'
+    if key=='self_discharge':
+        original={NAMES[0]:'1% per 30-day month, Table 3',NAMES[1]:'0.013% per day, Table 1',NAMES[2]:'0.017% per day, Table 5'}[name]
+        return 'Historical literature proxy',J+', pp. 1597–1598: '+original+'; converted geometrically to hourly rate.'
+    if key=='degradation' and name==NAMES[0]: return 'Derived assumption',S+', p. 95, motivates capacity fade; own 80% retention after 15 years gives 100 × (1 − 0.8^(1/15)). Not a measured annual rate.'
+    if key=='dod' and is_h: return 'Transferred assumption',A+', p. 17, Table 13: generic hydrogen DoD transferred to cavern scenario; not cavern-specific evidence.'
+    notes={'build':'Illustrative construction period; not site-specific evidence.', 'cycle_life':'20,000 cycle scenario for hydro; 0 for hydrogen disables cycle-life constraint, not infinite physical life.', 'degradation':'Zero capacity fade is a model exclusion.', 'ratio':'Equal rated charging and discharge power (scenario).', 'replace':'100% of initial investment at replacement, full capacity restoration; not component-specific evidence.', 'residual':'Zero terminal value scenario, not a valuation.', 'charge_share':'50% of reference power CAPEX and fixed OPEX attributed to charging; common allocation assumed.', 'variable':'No separate variable OPEX included; unverified placeholder.'}
+    return 'Own scenario assumption',notes.get(key,'Own scenario assumption; requires validation.')
+
+# 5. Calculation audit helpers (display only; same calculation engine as above)
+def num(x):
+    """Use sufficient precision for substitutions; omit thousands separators in math."""
+    return format(Decimal(f'{x:.12g}'), 'f')
+
+def step(st, title, formula, substituted):
+    st.markdown('**'+title+'**')
+    st.latex(formula)
+    st.latex(substituted)
+
+def calculation_details(st, pd, name, p, g, result):
+    n=num; z=result
+    r,pi,eg = [g[x]/100 for x in ('wacc','inflation','grid_growth')]
+    eta,dod,a,k,delta,sigma,q,s = [p[x]/100 if x!='ratio' else p[x] for x in ('rte','dod','charge_share','ratio','degradation','self_discharge','replace','residual')]
+    P,d,N,T,h = [g[x] for x in ('power','duration','cycles','years','hold')]
+    st.caption('All equations below use the active input values, not hard-coded baseline results. Display values are rounded; calculations retain full numerical precision.')
+    st.markdown('#### Active input values')
+    records=[]
+    for scope,fields,values,base in [('Technical',TECH_FIELDS,p,BASE[name]),('Economic',COST_FIELDS,p,BASE[name]),('General',GEN_FIELDS,g,GENERAL)]:
+        for key,sym,label,unit,*_ in fields:
+            records.append({'Group':scope,'Parameter':label,'Value':values[key],'Unit':unit,'Status':'Reference value' if values[key]==base[key] else 'User-defined'})
+    st.dataframe(pd.DataFrame(records),hide_index=True,width='stretch')
+    st.markdown('#### 1. System dimensions and feasibility')
+    step(st,'Charging power',r'P_{in}=kP',rf'P_{{in}}={n(k)}\cdot {n(P)}={n(z["charge_power"])}\ \mathrm{{MW}}')
+    step(st,'Usable and nominal capacity',r'E_u=P d,\qquad E_n=E_u/DoD',rf'E_u={n(P)}\cdot {n(d)}={n(z["usable"])},\quad E_n={n(z["usable"])}/{n(dod)}={n(z["nominal"])}\ \mathrm{{MWh}}')
+    step(st,'Holding loss',r'S=(1-\sigma)^h',rf'S=(1-{n(sigma)})^{{{n(h)}}}={n(z["retention"])}')
+    step(st,'Maximum annual cycles',r'N_{max}=\frac{8760}{d/(\eta_{RT}k)+h+dS}',rf'N_{{max}}=\frac{{8760}}{{{n(d)}/({n(eta)}\cdot {n(k)})+{n(h)}+{n(d)}\cdot {n(z["retention"])}}}={n(z["max_cycles"])}')
+    if z['lcos'] is None:
+        st.error(z['reason']+'. No LCOS is returned. Change the scenario to obtain a feasible positive annual energy output.')
+        return
+    if p['cycle_life']>0:
+        step(st,'Replacement interval',r'L=\min(L_{cal},\lfloor L_{cyc}/N\rfloor)',rf'L=\min({p["life"]},\lfloor {p["cycle_life"]}/{n(N)}\rfloor)={z["interval"]}\ \mathrm{{years}}')
+    else:
+        step(st,'Replacement interval (cycle constraint disabled)',r'L=L_{cal}',rf'L={z["interval"]}\ \mathrm{{years}}')
+    st.markdown('#### 2. Initial investment and fixed OPEX')
+    step(st,'Power cost scaling',r'm=1-a+ak',rf'm=1-{n(a)}+{n(a)}\cdot {n(k)}={n(z["scale"])}')
+    step(st,'Initial CAPEX',r'CAPEX=1000(c_P Pm+c_E E_n)',rf'CAPEX=1000({n(p["power"])}\cdot {n(P)}\cdot {n(z["scale"])}+{n(p["energy"])}\cdot {n(z["nominal"])})')
+    st.latex(rf'CAPEX={n(z["initial"])}\ \mathrm{{EUR}}')
+    step(st,'Construction financing',r'FV(CAPEX)=CAPEX(1+r)^{CP/12}',rf'FV(CAPEX)={n(z["initial"])}(1+{n(r)})^{{{p["build"]}/12}}={n(z["compounded"])}\ \mathrm{{EUR}}')
+    step(st,'Annual fixed OPEX',r'O_{fixed}=1000(f_P Pm+f_E E_n)',rf'O_{{fixed}}=1000({n(p["fixed"])}\cdot {n(P)}\cdot {n(z["scale"])}+{n(p["fixed_energy"])}\cdot {n(z["nominal"])})={n(z["fixed_opex"])}\ \mathrm{{EUR}}')
+    st.markdown('#### 3. Annual calculation — choose any operating year')
+    t=st.selectbox('Operating year',range(1,T+1),key='audit_year_'+name)
+    row=z['rows'][t-1]; age=row['Age_at_start']; fade=row['Capacity_factor']; ein=row['Charged_MWh']; eout=row['Discharged_MWh']; disc=row['Discount_divisor']
+    step(st,'Technology age and capacity retention',r'A_t=(t-1)\bmod L,\qquad F_t=(1-\delta)^{A_t}',rf'A_{{{t}}}=({t}-1)\bmod {z["interval"]}={age},\quad F_{{{t}}}=(1-{n(delta)})^{{{age}}}={n(fade)}')
+    step(st,'Charging energy',r'E_{in,t}=E_uNF_t/\eta_{RT}',rf'E_{{in,{t}}}={n(z["usable"])}\cdot {n(N)}\cdot {n(fade)}/{n(eta)}={n(ein)}\ \mathrm{{MWh}}')
+    step(st,'Discharged energy',r'E_{out,t}=E_uNF_tS',rf'E_{{out,{t}}}={n(z["usable"])}\cdot {n(N)}\cdot {n(fade)}\cdot {n(z["retention"])}={n(eout)}\ \mathrm{{MWh}}')
+    step(st,'Operating costs',r'O_t=(O_{fixed}+vE_{out,t})(1+\pi)^t',rf'O_{{{t}}}=({n(z["fixed_opex"])}+{n(p["variable"])}\cdot {n(eout)})(1+{n(pi)})^{{{t}}}')
+    st.latex(rf'O_{{{t}}}={n(row["OPEX"])}\ \mathrm{{EUR}}')
+    step(st,'Charging electricity costs',r'C_t=E_{in,t}c_{el}',rf'C_{{{t}}}={n(ein)}\cdot({n(g["price"])})={n(row["Charging"])}\ \mathrm{{EUR}}')
+    step(st,'Grid fees',r'G_t=E_{in,t}g_0(1+e_g)^t',rf'G_{{{t}}}={n(ein)}\cdot {n(g["grid"])}(1+{n(eg)})^{{{t}}}={n(row["Grid_fees"])}\ \mathrm{{EUR}}')
+    if t<T and t%z['interval']==0:
+        step(st,'Replacement investment',r'I_{rep,t}=q\,CAPEX(1+\pi)^t',rf'I_{{rep,{t}}}={n(q)}\cdot {n(z["initial"])}(1+{n(pi)})^{{{t}}}={n(row["Replacement"])}\ \mathrm{{EUR}}')
+    else: st.markdown(f'**Replacement investment:** $I_{{rep,{t}}}=0$ EUR (no scheduled replacement in this year).')
+    if t==T:
+        step(st,'Terminal residual value',r'R_T=s\,CAPEX(1+\pi)^T',rf'R_{{{t}}}={n(s)}\cdot {n(z["initial"])}(1+{n(pi)})^{{{T}}}={n(row["Residual"])}\ \mathrm{{EUR}}')
+    else: st.markdown(f'**Residual value:** $R_{{{t}}}=0$ EUR (not the terminal year).')
+    step(st,'Discount divisor',r'D_t=(1+r)^t',rf'D_{{{t}}}=(1+{n(r)})^{{{t}}}={n(disc)}')
+    st.latex(r'PV_{cost,t}=\frac{O_t+C_t+G_t+I_{rep,t}-R_t}{D_t}')
+    st.latex(rf'PV_{{cost,{t}}}=\frac{{{n(row["OPEX"])}+({n(row["Charging"])})+{n(row["Grid_fees"])}+{n(row["Replacement"])}-{n(row["Residual"])}}}{{{n(disc)}}}')
+    st.latex(rf'PV_{{cost,{t}}}={n(row["Net_discounted_cost"])}\ \mathrm{{EUR}}')
+    step(st,'Discounted electricity output',r'PV_{energy,t}=E_{out,t}/D_t',rf'PV_{{energy,{t}}}={n(eout)}/{n(disc)}={n(row["Discounted_MWh"])}\ \mathrm{{MWh}}')
+    st.markdown('#### 4. Complete annual calculation and export')
+    annual=pd.DataFrame(z['rows'])
+    st.caption('Each row corresponds to one operating year. PV columns are discounted to commissioning (t = 0); residual is a positive recovery and is subtracted from costs.')
+    st.dataframe(annual,width='stretch',hide_index=True)
+    st.download_button('Download all annual calculations (CSV)',annual.to_csv(index=False),f'{name.replace(" ","_")}_annual_calculation.csv','text/csv',key='annual_'+name)
+    st.markdown('#### 5. Lifetime sums and final LCOS')
+    st.dataframe(pd.DataFrame([{'Cost component':x.replace('_',' '),'Discounted cost (EUR)':y,'Contribution (EUR/MWh)':y/z['discounted_energy']} for x,y in z['pv'].items()]),width='stretch',hide_index=True)
+    st.latex(MAIN_EQ)
+    pv=z['pv']; total=sum(pv.values()); energy=z['discounted_energy']
+    st.latex(rf'LCOS=\frac{{{n(pv["Initial_CAPEX"])}+{n(pv["OPEX"])}+({n(pv["Charging"])})+{n(pv["Grid_fees"])}+{n(pv["Replacement"])}-{n(-pv["Residual"])}}}{{{n(energy)}}}')
+    st.latex(rf'LCOS=\frac{{{n(total)}}}{{{n(energy)}}}={z["lcos"]:.2f}\ \mathrm{{EUR/MWh}}')
+    st.metric('Calculated LCOS',f'{z["lcos"]:,.2f} €/MWh')
+
+# 6. Streamlit interface
 
 def main():
     import streamlit as st
     import pandas as pd
     import plotly.express as px
-    st.set_page_config(page_title='SERTS Assignment | LCOS', layout='wide')
+    st.set_page_config(page_title='SERTS Assignment | LCOS Model',layout='wide')
     st.title('SERTS Assignment')
     st.markdown('### A Techno-Economic Comparison for the Levelized Cost of Storage of Lithium-Ion Batteries, Pumped Hydro, and Hydrogen Storage for Grid Balancing')
-    st.caption('Analytical model • Version 1 • Preliminary reference data • Base cost year: 2025')
-    st.divider()
-    def key(name,k): return 'restart_'+name+'_'+k
-    for name,p in BASE.items():
-        for k,v in p.items(): st.session_state.setdefault(key(name,k),v)
+    st.caption('Analytical model · Chapter 2 equations · Version 3')
+    def key(name,k): return 'v3_'+name+'_'+k
+    for name in NAMES:
+        for k,v in BASE[name].items(): st.session_state.setdefault(key(name,k),v)
     for k,v in GENERAL.items(): st.session_state.setdefault(key('common',k),v)
     def reset():
-        for name,p in BASE.items():
-            for k,v in p.items(): st.session_state[key(name,k)]=v
+        for name in NAMES:
+            for k,v in BASE[name].items(): st.session_state[key(name,k)]=v
         for k,v in GENERAL.items(): st.session_state[key('common',k)]=v
-    # All tabs share the same state; no widget state is lost when switching tabs.
-    overview, method, inputs = st.tabs(['Overview','Methodology','Input Parameters'])
+    # Tabs keep widgets mounted so edits persist and results use the same state.
+    overview, method, inputs=st.tabs(['Overview','Methodology','Input Parameters'])
+    colors=dict(zip(NAMES,['#29866c','#3977be','#bf8030']))
+    def render_inputs(fields, names):
+        cols=st.columns([.65,2.1,1.05]+[1.4]*len(names))
+        for c,lab in zip(cols,['Symbol','Parameter','Unit']+['Value' if name=='common' else name for name in names]): c.markdown('**'+lab+'**')
+        for k,sym,label,unit,low,high,inc,desc,source in fields:
+            cols=st.columns([.65,2.1,1.05]+[1.4]*len(names))
+            cols[0].markdown('$'+sym+'$'); cols[1].write(label); cols[2].write(unit)
+            for c,name in zip(cols[3:],names):
+                c.number_input(f'{name}: {label}',min_value=low,max_value=high,step=inc,key=key(name,k),label_visibility='collapsed',help=desc,format='%d' if isinstance(inc,int) else ('%.10f' if k=='self_discharge' else '%.6f' if k=='degradation' else '%.4f'))
     with inputs:
         st.header('Input Parameters')
-        st.caption('Edit any value. All monetary inputs are in EUR at the base cost date unless stated otherwise.')
-        st.button('Reset all inputs to reference values', on_click=reset)
-        st.markdown(f'**Reference dataset:** [Aduama et al. (2026), Table 13]({ADUAMA}) for Li-ion and pumped hydro; [PyPSA technology-data, costs_2025.csv]({PYPSA}) for the hydrogen cavern system (Hydrogen-charger, Hydrogen-discharger, Hydrogen-store; based on Viswanathan et al., 2022). [ECB 2025 exchange rate]({ECB}): 1 EUR = 1.13 USD.')
-        st.info('Literature estimates are not German project quotations. Hydrogen is a separate cavern-specific scenario. Construction periods, replacement shares and residual values are provisional assumptions.')
-        def matrix(fields):
-            cols=st.columns([2,1,1,1])
-            for c,label in zip(cols,['Parameter',*NAMES]): c.markdown('**'+label+'**')
-            for k,label,unit,low,high,step,helptext in fields:
-                cols=st.columns([2,1,1,1])
-                cols[0].write(f'{label} ({unit})')
-                for c,name in zip(cols[1:],NAMES):
-                    c.number_input(f'{name}: {label}', min_value=low,max_value=high,step=step,
-                                   key=key(name,k),label_visibility='collapsed',help=helptext,
-                                   format='%d' if isinstance(step,int) else '%.3f')
+        st.caption('Same 8 technical, 8 economic and 10 general input definitions as Chapter 2. Monetary inputs are in EUR. Rates are entered in percent.')
+        st.button('Reset all inputs to reference values',on_click=reset)
+        st.markdown(f'**Reference datasets:** {A}, pp. 16–17, Tables 12–13 (Li-ion and pumped hydro); {H} (hydrogen cavern system); [Bundesnetzagentur 2025 market data]({SMARD}).')
+        st.warning('Preliminary literature-based reference scenario. Some values are historical proxies or own assumptions. Source details and conversions are listed below; these are not verified German project quotations.')
         st.subheader('1. Technical parameters')
-        matrix(TECH_FIELDS)
-        st.caption('RTE, DoD and lifetime: Aduama Table 13 (Li-ion, PSH); hydrogen RTE = 0.6963 × 0.4869, lifetime = 30 years (PyPSA); hydrogen DoD = 95% borrowed as a provisional assumption from Aduama. Construction durations 12 / 60 / 36 months are own illustrative assumptions; not verified site-specific figures.')
-        st.subheader('2. Technology-specific economic parameters')
-        matrix(COST_FIELDS)
-        st.caption('Aduama Table 13 costs converted from constant 2025 USD to EUR using 1.13 USD/EUR; PSH variable OPEX is neglected in that source. Energy-related fixed OPEX = 0 for Li-ion/PSH because only power-related fixed OPEX is used. Hydrogen: power cost = sum of charger/discharger entries (assumed equal electrical rating), energy cost = 6.01 / 0.4869 EUR per nominal electrical output-equivalent kWh, fixed OPEX calculated from component FOM. Hydrogen variable OPEX = 0 is an unverified placeholder; compression/auxiliary costs and exact nameplate cost basis require validation. Replacement 100% and residual 0% are own scenario settings, not measured values.')
+        st.caption('Physical and operational characteristics of each storage technology.')
+        render_inputs(TECH_FIELDS,NAMES)
+        st.subheader('2. Economic parameters')
+        st.caption('Technology-specific investment and operating costs.')
+        render_inputs(COST_FIELDS,NAMES)
         p={name:{k:st.session_state[key(name,k)] for k in BASE[name]} for name in NAMES}
-        st.subheader('3. Visual comparison of technology inputs')
-        fields={f[1]:f for f in TECH_FIELDS+COST_FIELDS}
-        selected=st.multiselect('Select parameters to compare', list(fields),default=['Round-trip efficiency','Energy CAPEX'])
+        st.subheader('3. Visual comparison of technology parameters')
+        fields={f[2]:f for f in TECH_FIELDS+COST_FIELDS}
+        selected=st.multiselect('Select parameters to compare',list(fields),default=['Round-trip efficiency','Energy-specific CAPEX'])
         for label in selected:
-            k,_,unit,*_=fields[label]
-            data=pd.DataFrame({'Technology':NAMES, 'Value':[p[n][k] for n in NAMES]})
-            fig=px.bar(data,x='Technology',y='Value',color='Technology',text_auto='.3~g',title=label,labels={'Value':unit})
-            fig.update_layout(showlegend=False); st.plotly_chart(fig,width='stretch',key='input_chart_'+k)
-        st.divider()
-        st.subheader('4. Common operational and financial assumptions')
-        for k,label,unit,low,high,step,helptext in GEN_FIELDS:
-            st.number_input(f'{label} ({unit})', min_value=low,max_value=high,step=step,key=key('common',k),help=helptext,format='%d' if isinstance(step,int) else '%.2f')
-        st.markdown(f'**Sources:** [Friedel et al. (2026), Table 1 and Eqs. 2–6]({FRIEDEL}) motivate the common financial inputs; 8% WACC, 2% inflation, 2% grid fee escalation follow their assumptions (not independently estimated German WACC). [Bundesnetzagentur: 2025 electricity market]({SMARD}) reports 89.32 EUR/MWh average day-ahead price. [Aduama, Table 14]({ADUAMA}) provides application-specific power, duration and cycling ranges. The 100 MW, 8 h, 250 cycles and 30-year common horizon are selected analytical scenario settings, not a measured operating profile.')
-        st.markdown(f'**Grid fees:** 0 EUR/MWh is a zero-fee scenario, not a legal eligibility determination. Friedel Table 3 gives 57 EUR/MWh for Germany using older data; this can be tested manually. [Bundesnetzagentur: grid tariff reform, May 2026]({GRID}). Confirm site, commissioning date and storage-specific treatment before selecting an applicable tariff.')
+            k,sym,_,unit,*_=fields[label]
+            frame=pd.DataFrame({'Technology':NAMES,'Value':[p[name][k] for name in NAMES]})
+            fig=px.bar(frame,x='Technology',y='Value',color='Technology',color_discrete_map=colors,text_auto='.4~g',title=label,labels={'Value':unit})
+            fig.update_layout(showlegend=False); st.plotly_chart(fig,width='stretch',key='chart_'+k)
+        st.subheader('4. General model assumptions')
+        st.caption('Common financial and operational conditions.')
+        render_inputs(GEN_FIELDS,['common'])
         g={k:st.session_state[key('common',k)] for k in GENERAL}
-        export=pd.DataFrame([{'Technology':n,**p[n]} for n in NAMES])
-        st.download_button('Download technology inputs (CSV)',export.to_csv(index=False),'technology_inputs.csv','text/csv')
-        st.download_button('Download common assumptions (CSV)',pd.DataFrame([g]).to_csv(index=False),'common_assumptions.csv','text/csv')
+        with st.expander('Scientific sources and status of each reference input'):
+            st.write('Methodological references justify the use of each parameter. Value references document its starting value; these are not necessarily the same source. Updated user inputs are not attributed to the literature.')
+            for title,fs,ns in [('Technical parameters',TECH_FIELDS,NAMES),('Economic parameters',COST_FIELDS,NAMES),('General model assumptions',GEN_FIELDS,[None])]:
+                st.markdown('#### '+title)
+                for k,sym,label,unit,*_,source in fs:
+                    st.markdown(f'**${sym}$ — {label} ({unit})**  \nMethod: {source}')
+                    for name in ns:
+                        base=GENERAL[k] if name is None else BASE[name][k]; current=g[k] if name is None else p[name][k]
+                        status,note=provenance(k,name)
+                        st.markdown(f'**{name or "Common"} — {num(base)}** ({status}): {note}'+(' **Current value modified.**' if current!=base else ''))
+        st.download_button('Download technology inputs (CSV)',pd.DataFrame([{'Technology':name,**p[name]} for name in NAMES]).to_csv(index=False),'technology_inputs.csv','text/csv')
+        st.download_button('Download general assumptions (CSV)',pd.DataFrame([g]).to_csv(index=False),'general_assumptions.csv','text/csv')
     with method:
         st.header('Methodology')
-        st.markdown(f'**Main source:** [Friedel et al. (2026), A comparison of long duration energy storage technologies based on levelized cost of storage]({FRIEDEL}), pp. 5–6, Eqs. (2)–(6). **Extension:** [Jülch (2016), Comparison of electricity storage options using levelized cost of storage (LCOS) method]({JUELCH}), pp. 1596–1597, Eqs. (1)–(7).')
-        st.write('Our own adaptation combines both approaches. LCOS is the discounted cost per MWh of discharged electricity. The commercial operation date is t = 0; annual cash and energy flows are booked at year-end from year 1 to T.')
-        st.latex(r'LCOS=\frac{FV(CAPEX)+\sum_{t=1}^{T}\frac{O_t+C_t+G_t+I_{rep,t}-R_t}{(1+r)^t}}{\sum_{t=1}^{T}\frac{E_{out,t}}{(1+r)^t}}')
-        st.table(pd.DataFrame([
-            ['LCOS','EUR/MWh','Discounted lifetime cost per MWh discharged'],['CAPEX','EUR','Initial investment, before construction financing'],['FV(CAPEX)','EUR','Investment compounded to start of operation'],['O_t','EUR/year','Operating and maintenance cost'],['C_t','EUR/year','Cost of charging electricity'],['G_t','EUR/year','Volumetric charging grid fees'],['I_rep,t','EUR','Replacement investment at year t'],['R_t','EUR','Terminal residual value (zero before T)'],['E_out,t','MWh/year','Electrical energy discharged'],['r','fraction/year','Nominal WACC'],['t, T','years','Year index and common analysis period']],columns=['Symbol','Unit','Meaning']))
-        st.subheader('Supporting equations')
-        st.latex(r'FV(CAPEX)=CAPEX(1+r)^{CP/12}')
-        st.caption('Friedel Eq. (3): CP = construction period in months; all initial investment assumed paid at construction start.')
-        st.latex(r'E_u=P d,\qquad E_n=E_u/DoD,\qquad CAPEX=1000(c_P P+c_E E_n)')
-        st.caption('Friedel Eqs. (4)–(6); Jülch Eq. (3) and cost separation. P [MW], d [h], E_u usable and E_n nominal discharge-equivalent capacity [MWh]; DoD fraction, c_P [EUR/kW], c_E [EUR/kWh]. Factor 1000 converts MW/MWh to kW/kWh.')
-        st.latex(r'E_{out,t}=E_u N,\quad E_{in,t}=E_{out,t}/\eta,\quad N_{max}=8760/[d(1+1/\eta)]')
-        st.caption('Friedel Eqs. (4)–(5) and RTE in Eq. (2). N = equivalent cycles/year; eta = round-trip efficiency. Own time-limit derivation assumes equal charge/discharge power, no simultaneous operation or downtime. Infeasible targets are not silently capped.')
-        st.latex(r'O_t=[1000(Pf_P+E_nf_E)+v E_{out,t}](1+\pi)^t')
-        st.caption('Friedel Eq. (2), extended with fixed and variable OPEX: f_P [EUR/kW/year], f_E [EUR/kWh/year], v [EUR/MWh output], pi = nominal annual escalation fraction.')
-        st.latex(r'C_t=E_{in,t}c_{el},\qquad G_t=E_{in,t}g_0(1+e_g)^t')
-        st.caption('Friedel Eq. (2): fixed nominal charging price c_el, initial grid fee g_0 [EUR/MWh input], constant annual grid fee escalation e_g.')
-        st.latex(r'I_{rep,t}=\begin{cases}q\,CAPEX(1+\pi)^t & t<T,\ t\ \mathrm{multiple\ of}\ L\\0 & \mathrm{otherwise}\end{cases}')
-        st.latex(r'R_t=\begin{cases}s\,CAPEX(1+\pi)^T & t=T\\0 & t<T\end{cases}')
-        st.caption('Jülch Eqs. (1)–(2) motivate replacement and recovery values; the specific scheduling, shares and escalation are our simplifying assumptions. L = technical lifetime in integer years; q = replacement share; s = terminal residual share (both fractions of original CAPEX). Percentages entered in the UI are divided by 100.')
-        st.subheader('Scope and limitations')
-        st.write('Electricity-to-electricity comparison at equal usable discharge power and duration. All amounts use a 2025 starting cost basis with nominal escalation; the result is a discounted levelized nominal cost, not a constant-real-price tariff. Energy output is constant per operating year. Component-specific replacement, cycle aging, self-discharge, downtime, site-specific cost scaling, taxes, and decommissioning are not yet modeled. The data sources and capacity mappings are preliminary. This is not a reproduction of either original paper.')
-        st.write('Grid balancing in this study means hourly energy shifting between renewable generation and demand, not frequency regulation or reserve-market participation. This version does not yet simulate German hourly data: cycles and charging price are scenario inputs. The later dispatch model will provide actual annual input/output and charging costs.')
+        st.write('LCOS is the ratio of discounted lifetime costs to discounted lifetime discharged electrical energy. The model combines Friedel et al. (2026) with replacement investments and residual values from Jülch (2016), and simplified ageing inspired by Schmidt et al. (2019).')
+        st.latex(MAIN_EQ)
+        st.markdown(f'**Main references:** {F}, pp. 5–6, Eqs. (2)–(6); {J}, pp. 1596–1597, Eqs. (1)–(7); {S}, pp. 95–97. This is an own methodological adaptation, not a verbatim reproduction.')
+        st.subheader('Input definitions — Sections 2.3–2.5')
+        for title,fields in [('Technical parameters',TECH_FIELDS),('Economic parameters',COST_FIELDS),('General model assumptions',GEN_FIELDS)]:
+            with st.expander(title):
+                rows=['| Symbol | Parameter | Unit | Description |','|---|---|---|---|']
+                for k,sym,label,unit,*_,desc,source in fields: rows.append(f'| ${sym}$ | {label} | {unit} | {desc} |')
+                st.markdown('\n'.join(rows))
+        st.subheader('Calculated variables for the LCOS formula — Section 2.6')
+        st.caption('Direct input parameters only; previously defined intermediate values are reused.')
+        cols=st.columns([.9,1.5,.65,3.8,1.55])
+        for c,l in zip(cols,['Symbol','Variable','Unit','Formula','Direct input parameters']): c.markdown('**'+l+'**')
+        for sym,label,unit,equations,direct in EQ_ROWS:
+            cols=st.columns([.9,1.5,.65,3.8,1.55]); cols[0].markdown('$'+sym+'$'); cols[1].write(label); cols[2].write(unit)
+            for eq in equations: cols[3].latex(eq)
+            if sym=='E_{out,t}': cols[3].caption('If cycle lifetime is disabled: L = calendar lifetime.')
+            cols[4].markdown('$'+direct+'$'); st.divider()
+        st.markdown('**Feasibility constraint**')
+        st.latex(r'P_{in}=kP,\qquad N_{max}=\frac{8760}{d/(\eta_{RT}k)+h+dS},\qquad 0<N\leq N_{max}')
+        st.write('The constraint is an own derivation for sequential charging, holding and discharging at beginning of life. No result is returned for zero or infeasible cycles or for a replacement interval below one year.')
+        st.caption('t = 1, …, T; operation begins at t = 0. Annual flows are at year-end. Percentages enter as fractions. 1,000 converts MW/MWh to kW/kWh. Discount rate r is nominal. Charging price is constant nominal; OPEX, replacement and terminal recovery escalate with inflation; grid fees have their own escalation.')
+        st.markdown(f'**Methodological basis:** {F}, pp. 5–7; {J}, pp. 1597–1599; {S}, pp. 95–97; {M}, p. 7, Table 1 (capacity-related OPEX). Cost allocation, replacement timing, recovery shares, holding losses and annual ageing are model-specific adaptations.')
+        with st.expander('Scope and scientific limitations'):
+            st.write('Electricity-to-electricity comparison at equal initial usable discharge-equivalent capacity and rated discharge power. The energy capacity cost basis is assumed consistent with nominal discharge-equivalent capacity; literature mappings require validation. All initial CAPEX is assumed paid at construction start. The model restores full capacity at replacement, uses a single system-level lifetime, omits independent cycle-induced degradation and uses an assumed terminal recovery share. All three technologies must meet the specified common cycle target; later capacity fade reduces annual energy delivered. A lower LCOS does not automatically imply a higher grid-balancing contribution. This version does not simulate hourly German grid dispatch, frequency control or reserve markets. No live market-data download is required.')
     with overview:
         st.header('Overview')
-        st.write('Compare three electricity storage technologies under the same analytical service assumptions. Use Methodology to inspect the equations and Input Parameters to change assumptions.')
-        st.warning('Preliminary analytical scenario only — not yet a validated German grid-balancing result.')
-        results={n:calculate(p[n],g) for n in NAMES}
-        cols=st.columns(3)
-        for c,n in zip(cols,NAMES):
-            result=results[n]
-            c.metric(n,'N/A' if result['lcos'] is None else f"{result['lcos']:,.2f} EUR/MWh")
-            if result['lcos'] is None: c.caption(result['reason']+f"; max {result['max_cycles']:.1f} cycles/year")
-        st.caption(f"Common scenario: {g['power']:g} MW · {g['duration']:g} h · {g['cycles']:g} cycles/year · {g['years']} years · WACC {g['wacc']:g}%")
-        valid=[{'Technology':n,'LCOS (EUR/MWh)':v['lcos']} for n,v in results.items() if v['lcos'] is not None]
+        st.caption(f'Common scenario: {g["power"]:g} MW · {g["duration"]:g} h · {g["cycles"]:g} cycles/year · {g["years"]} years · WACC {g["wacc"]:g}%')
+        st.warning('Analytical reference scenario — not yet a validated German grid-balancing result.')
+        results={name:calculate(p[name],g) for name in NAMES}
+        for c,name in zip(st.columns(3),NAMES):
+            z=results[name]; c.metric(name,'N/A' if z['lcos'] is None else f'{z["lcos"]:,.2f} €/MWh')
+            if z['lcos'] is None: c.caption(z['reason'])
+        valid=[{'Technology':name,'LCOS (€/MWh)':z['lcos']} for name,z in results.items() if z['lcos'] is not None]
         if valid:
-            fig=px.bar(pd.DataFrame(valid),x='Technology',y='LCOS (EUR/MWh)',color='Technology',text_auto='.2f')
+            fig=px.bar(pd.DataFrame(valid),x='Technology',y='LCOS (€/MWh)',color='Technology',color_discrete_map=colors,text_auto='.2f')
             fig.update_layout(showlegend=False); st.plotly_chart(fig,width='stretch')
-        if len(valid)!=len(NAMES): st.info('A full like-for-like comparison requires a feasible positive cycle target for all technologies.')
-        summary=pd.DataFrame([{'Technology':n,'Usable capacity (MWh)':v['usable'],'Nominal equivalent (MWh)':v['nominal'],'Initial CAPEX (EUR)':v['initial'],'Max cycles/year':v['max_cycles'],'Annual output (MWh)':v.get('annual_output'),'Annual charging (MWh)':v.get('annual_input'),'LCOS (EUR/MWh)':v['lcos']} for n,v in results.items()])
-        st.dataframe(summary.round(2),width='stretch',hide_index=True)
-        with st.expander('Calculation details: discounted cost components'):
-            for n,v in results.items():
-                if v['lcos'] is not None:
-                    st.markdown('**'+n+'**')
-                    st.dataframe(pd.DataFrame([{'Component':k,'Discounted EUR':x,'EUR/MWh output':x/v['discounted_energy']} for k,x in v['pv'].items()]).round(2),width='stretch',hide_index=True)
-                    st.caption(f"Discounted discharged energy: {v['discounted_energy']:,.2f} MWh")
-        st.download_button('Download results (CSV)',summary.to_csv(index=False),'lcos_results.csv','text/csv')
+        if len(valid)!=len(NAMES): st.info('Only feasible scenarios are plotted. A complete comparison requires all three technologies to be feasible.')
+        st.subheader('Detailed calculation')
+        st.write('Expand a technology to inspect every calculation, including numeric substitutions, year-by-year costs and energy flows, lifetime discounting and the final LCOS.')
+        for name,z in results.items():
+            with st.expander(f'{name} — full calculation'+(' (infeasible)' if z['lcos'] is None else f' · {z["lcos"]:,.2f} €/MWh')):
+                calculation_details(st,pd,name,p[name],g,z)
+        summary=pd.DataFrame([{'Technology':name,'LCOS (EUR/MWh)':z['lcos'],'Usable capacity (MWh)':z['usable'],'Nominal equivalent (MWh)':z['nominal'],'Charging power (MW)':z['charge_power'],'Maximum annual cycles':z['max_cycles'],'Year 1 output (MWh)':z.get('annual_output'),'Status':z.get('reason','Feasible')} for name,z in results.items()])
+        st.download_button('Download LCOS results (CSV)',summary.to_csv(index=False),'lcos_results.csv','text/csv')
 
-if __name__ == '__main__':
+if __name__=='__main__':
     main()
