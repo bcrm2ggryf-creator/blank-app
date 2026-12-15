@@ -73,9 +73,8 @@ def calculate(p,fx):
 # Hourly extension: independent renewable-residual-load dispatch scenario.
 import numpy as np
 import requests
-import io
+from pathlib import Path
 from plotly import graph_objects as go
-from plotly.subplots import make_subplots
 
 DATA_API='https://api.energy-charts.info/'
 HOURLY_COLUMNS=['timestamp','demand_mw','renewables_mw','price_eur_mwh']
@@ -214,100 +213,93 @@ def hourly_lcos(frame,p,fx):
     return first,firststats,a,parts
 
 
+# Fixed reference year; use a checked local data snapshot whenever available.
+SNAPSHOT = Path(__file__).resolve().with_name('hourly_2025.csv')
+
+@st.cache_data(show_spinner=False, persist='disk')
+def load_2025(snapshot_version):
+    if SNAPSHOT.is_file():
+        data = validate_hourly(pd.read_csv(SNAPSHOT), 2025)
+        meta = SNAPSHOT.with_suffix('.txt')
+        provenance = meta.read_text(encoding='utf-8').strip() if meta.exists() else 'Local hourly_2025.csv; source metadata not supplied. Verify provenance before citing.'
+        return data, provenance + ' | Local 2025 snapshot.'
+    return fetch_hourly(2025)
+
+@st.cache_data(show_spinner=False)
+def annual_results(data, params, fx):
+    return {n: hourly_lcos(data, params[n], fx)[1:] for n in NAMES}
+
+
+def comparison_tables(out, reference):
+    summary=[]; energy=[]; lcos=[]
+    for n in NAMES:
+        s, annual, parts=out[n]
+        ref=reference[n]; ref_first=ref[1][0]; ref_parts=ref[4]
+        base=sum(ref_parts.values()); result=sum(parts.values()); delta=result-base
+        summary.append({'Technology':n,
+            'Reference discharge (GWh)':ref_first['Delivered_MWh']/1000,
+            'Simulated charge (GWh)':s['Charged MWh']/1000,
+            'Simulated discharge (GWh)':s['Delivered MWh']/1000,
+            'Simulated loss (GWh)':s['Loss MWh']/1000,
+            'Simulated cycles':s['DoD cycles'],
+            'Simulated charging price (€/MWh)':s['Charging price EUR/MWh'],
+            'Reference LCOS (€/MWh)':base,'Hourly LCOS (€/MWh)':result,'Change (€/MWh)':delta,
+            'CAPEX + O&M change (€/MWh)':parts['CAPEX']+parts['O&M']-ref_parts['CAPEX']-ref_parts['O&M'],
+            'Charging cost change (€/MWh)':parts['Charging electricity']-ref_parts['Charging electricity'],
+            'Grid fee change (€/MWh)':parts['Grid fees']-ref_parts['Grid fees']})
+        energy.extend({'Technology':n,'Flow':label,'GWh':s[key]/1000} for label,key in [('Charged','Charged MWh'),('Discharged','Delivered MWh'),('Losses','Loss MWh')])
+        lcos.extend([{'Technology':n,'Scenario':'Annual-input reference','EUR/MWh':base},{'Technology':n,'Scenario':'Hourly simulation 2025','EUR/MWh':result}])
+    return pd.DataFrame(summary),pd.DataFrame(energy),pd.DataFrame(lcos)
+
+
 def hourly_tab(p,fx,reference):
-    st.header('Hourly Grid Balancing | Germany')
-    st.markdown('**Purpose:** compare independent storage projects against the same historical renewable residual load. This is a rule-based energy-shifting scenario, not frequency regulation, market arbitrage or a prediction of outages.')
-    st.markdown('**1 · Data → 2 · Residual load → 3 · Storage dispatch → 4 · Annual indicators → 5 · LCOS**')
-    st.markdown('[Energy-Charts API / Fraunhofer ISE](https://api.energy-charts.info/) — German public net generation and grid load (MW); [Bundesnetzagentur | SMARD.de](https://www.smard.de/home/downloadcenter/download-marktdaten) — DE-LU day-ahead prices (EUR/MWh), via Energy-Charts. CC BY 4.0. The German calendar year is aligned in UTC; 15-minute powers and prices are averaged to one-hour intervals. Hourly prices before October 2025 are retained if already hourly. Missing or duplicate intervals are rejected.')
-    year=int(st.selectbox('Historical calendar year',[2025,2024,2023],key='hourly_year'))
-    mode=st.radio('Data input',['Download historical data','Upload prepared hourly CSV'],horizontal=True,key='hourly_mode')
-    key=f'hourly_data_{year}'
-    data=None; provenance=None
-    if mode=='Download historical data':
-        if st.button('Download data and prepare simulation',key='fetch_hourly'):
-            try:
-                with st.spinner('Downloading and validating historical data…'):
-                    st.session_state[key]=fetch_hourly(year)
-            except Exception as exc:st.error(f'Data retrieval failed: {exc}. Use the CSV option. No substitute data were generated.')
-        if key in st.session_state:data,provenance=st.session_state[key]
-    else:
-        st.caption('CSV: timestamp (ISO 8601 with offset), demand_mw, renewables_mw, price_eur_mwh. Complete German calendar year; hourly averages, decimal points. Record the original dataset and preprocessing.')
-        st.download_button('Download CSV column template',','.join(HOURLY_COLUMNS)+'\n','hourly_template.csv','text/csv')
-        file=st.file_uploader('Prepared hourly CSV',type='csv',key='hourly_upload')
-        source=st.text_input('Uploaded dataset source / preprocessing',key='hourly_csv_source')
-        if file is not None:
-            try:
-                data=validate_hourly(pd.read_csv(io.BytesIO(file.getvalue())),year)
-                provenance='User-supplied CSV: '+file.name+' | '+(source or 'Source not specified; not independently verified.')
-            except Exception as exc:st.error(str(exc))
-    with st.expander('Methodology and interpretation',expanded=data is None):
-        st.markdown('**Literature basis:** [Bhattacharyya et al. (2024), Sections 3.1–3.2, p. 5](https://doi.org/10.1016/j.egycc.2024.100131) uses excess power and storage energy balances; [Irshad et al. (2026), Section 2.1, p. 3](https://doi.org/10.1016/j.est.2026.122862) compares technologies using hourly power, efficiency and SOC constraints. Our greedy rule is an adaptation, not their optimization or a replication. LCOS follows Aduama et al. (2026) and the existing grid-fee extension.')
-        st.latex(r'R_h=L_h-G_{RE,h},\quad S_h=\max(-R_h,0),\quad D_h=\max(R_h,0)')
-        st.latex(r'K_t=P\tau DoD(1-d)^{t-1},\quad \Delta h=1\,\mathrm{h}')
-        st.latex(r'E_{ch,h}=\min(S_h\Delta h,P\Delta h,K_t-B_{h-1})')
-        st.latex(r'E_{dis,h}=\min(D_h\Delta h,P\Delta h,\eta_{RTE}B_{h-1})')
-        st.latex(r'B_h=B_{h-1}+E_{ch,h}-E_{dis,h}/\eta_{RTE},\quad 0\leq B_h\leq K_t')
-        st.latex(r'R_h^{after}=R_h+(E_{ch,h}-E_{dis,h})/\Delta h')
+    st.header('Hourly Grid Balancing | Germany 2025')
+    st.caption('Full calendar year (8,760 hours), simulated separately for each storage technology. Annual energy flows refer to operating year 1; LCOS includes the full project lifetime.')
+    try:
+        version=SNAPSHOT.stat().st_mtime_ns if SNAPSHOT.is_file() else None
+        with st.spinner('Loading historical 2025 data and calculating annual results…'):
+            data,provenance=load_2025(version)
+            out=annual_results(data,p,fx)
+    except (ValueError, OSError, requests.RequestException, KeyError) as exc:
+        st.error(f'2025 simulation unavailable: {exc}')
+        st.caption('The app automatically uses a local hourly_2025.csv snapshot if present; otherwise it retrieves the official Energy-Charts data. No estimated or synthetic results are shown. If the source is temporarily unavailable, refresh the app later or add the validated snapshot to the repository.')
+        return
+    summary,energy,lcos=comparison_tables(out,reference)
+    summary['Reference cycles']=[p[n]['N'] for n in NAMES]
+    summary['Reference charging price (€/MWh)']=[p[n]['price'] for n in NAMES]
+    st.subheader('1. Annual energy balance')
+    fig=px.bar(energy,x='Technology',y='GWh',color='Flow',barmode='group',text_auto='.1f',category_orders={'Technology':NAMES,'Flow':['Charged','Discharged','Losses']},color_discrete_map={'Charged':'#3978B9','Discharged':'#24958C','Losses':'#A0A7B3'})
+    fig.update_layout(height=370,legend_title_text='',yaxis_title='Energy in 2025 (GWh)',xaxis_title=None)
+    st.plotly_chart(fig,use_container_width=True)
+    st.caption('Charged = electricity taken from the grid in the simulated renewable-surplus hours. Discharged = electricity returned to the grid. Losses = charged minus discharged (cyclic state of charge). These are simulated project flows, not measured operation of existing plants.')
+    st.dataframe(summary[['Technology','Reference discharge (GWh)','Simulated discharge (GWh)','Reference cycles','Simulated cycles','Reference charging price (€/MWh)','Simulated charging price (€/MWh)']].round(2),hide_index=True,use_container_width=True)
+    st.caption('Fewer equivalent DoD cycles and less annual discharge usually raise the fixed cost per MWh. The charging price is weighted by the actual charging energy; it can be negative.')
+    st.subheader('2. Impact on LCOS')
+    fig=px.bar(lcos,x='Technology',y='EUR/MWh',color='Scenario',barmode='group',text_auto='.1f',category_orders={'Technology':NAMES,'Scenario':['Annual-input reference','Hourly simulation 2025']},color_discrete_map={'Annual-input reference':'#A0A7B3','Hourly simulation 2025':'#3978B9'})
+    fig.update_layout(height=390,legend_title_text='',yaxis_title='LCOS (€/MWh discharged)',xaxis_title=None)
+    st.plotly_chart(fig,use_container_width=True)
+    cols=['Technology','Reference LCOS (€/MWh)','Hourly LCOS (€/MWh)','Change (€/MWh)','CAPEX + O&M change (€/MWh)','Charging cost change (€/MWh)','Grid fee change (€/MWh)']
+    st.dataframe(summary[cols].round(2),hide_index=True,use_container_width=True)
+    st.caption('The three component changes sum to the total LCOS change before rounding. Positive values increase LCOS; negative values reduce it. O&M includes fixed and variable costs.')
+    for n in NAMES:
+        row=summary.loc[summary.Technology==n].iloc[0]
+        if not np.isfinite(row['Hourly LCOS (€/MWh)']):
+            st.warning(f'{n}: no positive lifetime discharge; hourly LCOS is undefined (not zero).')
+    st.markdown('**Interpretation:** Charging is restricted to hours when selected renewable generation exceeds national grid load. The same assets, investment costs and efficiencies are used in both models. Lower throughput can raise capital and fixed O&M per discharged MWh, even if charging electricity becomes cheaper. This is a conservative renewable-surplus dispatch scenario, not an optimized market operation or a profitability assessment. A higher LCOS does not establish that storage is uneconomic in Germany.')
+    with st.expander('Data and method',expanded=False):
+        st.markdown('[Energy-Charts API / Fraunhofer ISE](https://api.energy-charts.info/) — German public net generation and grid load (MW); [Bundesnetzagentur | SMARD.de](https://www.smard.de/home/downloadcenter/download-marktdaten) — DE-LU day-ahead prices (EUR/MWh), via Energy-Charts. CC BY 4.0.')
+        st.caption(provenance)
+        st.caption(f'{len(data):,} validated hourly intervals. Mean market price: {data.price_eur_mwh.mean():.2f} €/MWh. Renewable-surplus hours: {int((data.renewables_mw>data.demand_mw).sum()):,}.')
+        st.markdown('The calendar year is aligned to German local time and stored in UTC. Quarter-hourly power and prices are averaged to hours; missing and duplicate timestamps are rejected. Residual load excludes conventional generation, imports, exports and network constraints. All round-trip losses are represented on discharge (input-equivalent SOC). Charging and discharging are limited by power and capacity; cyclic SOC avoids net stock changes. The historical year is repeated across project life with declining usable capacity; the effective degradation input, fixed and variable costs, grid-fee scenario and discount rate remain unchanged. The manual cycles and charging price inputs apply only to the annual-input reference. Positive residual load does not imply actual unserved demand, and negative residual load does not imply measured curtailment.')
+        st.latex(r'R_h=L_h-G_{RE,h},\quad K_t=P\tau DoD(1-d)^{t-1}')
+        st.latex(r'E_{ch,h}=\min(\max(-R_h,0)\Delta h,P\Delta h,K_t-B_{h-1})')
+        st.latex(r'E_{dis,h}=\min(\max(R_h,0)\Delta h,P\Delta h,\eta_{RTE}B_{h-1})')
+        st.latex(r'B_h=B_{h-1}+E_{ch,h}-E_{dis,h}/\eta_{RTE}')
         st.latex(r'E_{d,t}=\sum_h E_{dis,h},\quad C_{charge,t}=\sum_h E_{ch,h}p_h')
         st.latex(r'N_{cycles,t}=\frac{\sum_h E_{ch,h}}{K_t},\quad \bar p_{elec,t}=\frac{C_{charge,t}}{\sum_h E_{ch,h}}')
-        st.latex(MAIN_COLOURED)
-        st.markdown('**Conventions:** input-equivalent capacity and all round-trip losses on discharge preserve the Aduama annual energy convention. Rated charge and discharge power are both P (own assumption). A repeated-year warm-up sets initial SOC equal to final SOC. The historical year is repeated across project life with declining usable capacity; effective degradation stays fixed at the input value (not recalibrated from simulated cycles). Grid-fee and CAPEX/O&M conventions are unchanged. The manual cycles and charging price inputs are not used in hourly LCOS. Positive residual load is not unserved demand, and negative residual load is not measured curtailment: conventional generation, imports/exports, network constraints and other flexibility are not modelled. Existing storage and load are not removed from historical observations. Each project is simulated separately, not simultaneously. No construction/replacement costs, price feedback, self-discharge, ramps or market revenue.')
-    if data is None:return
-    st.caption(provenance)
-    st.download_button('Download validated hourly input data',data.to_csv(index=False),'hourly_input.csv','text/csv')
-    st.subheader('1. Historical market data and residual load')
-    residual=data.demand_mw-data.renewables_mw
-    a,b,c=st.columns(3); a.metric('Validated hours',len(data)); b.metric('Renewable surplus hours',int((residual<0).sum())); c.metric('Mean day-ahead price',f'{data.price_eur_mwh.mean():.2f} €/MWh')
-    week=st.slider('Start hour of 7-day window',0,len(data)-168,0,step=24,key='hourly_week')
-    w=data.iloc[week:week+168].copy(); w['residual_mw']=w.demand_mw-w.renewables_mw
-    fig=make_subplots(rows=3,cols=1,shared_xaxes=True,subplot_titles=('Grid load and selected renewable production','Renewable residual load: negative = surplus','Day-ahead electricity price'),vertical_spacing=.09)
-    for field,name,color in [('demand_mw','Load','#64748b'),('renewables_mw','Renewables','#24958C')]:fig.add_trace(go.Scatter(x=w.timestamp,y=w[field],name=name,line=dict(color=color)),row=1,col=1)
-    fig.add_trace(go.Scatter(x=w.timestamp,y=w.residual_mw,name='Residual load',line=dict(color='#3978B9')),row=2,col=1);fig.add_hline(y=0,row=2,col=1)
-    fig.add_trace(go.Scatter(x=w.timestamp,y=w.price_eur_mwh,name='Price',line=dict(color='#B86B19')),row=3,col=1)
-    for row,unit in [(1,'MW'),(2,'MW'),(3,'EUR/MWh')]:fig.update_yaxes(title_text=unit,row=row,col=1)
-    fig.update_layout(height=660,hovermode='x unified');st.plotly_chart(fig,use_container_width=True)
-    st.caption('Window in UTC. Select a week to explore the time pattern; all 8,760/8,784 hours are used in the simulation. Residual load is a renewable-only accounting proxy.')
-    st.subheader('2. Simulated operation and energy balance')
-    try:
-        out={n:hourly_lcos(data,p[n],fx) for n in NAMES}
-    except ValueError as exc: st.error(str(exc));return
-    tech=st.selectbox('Technology for hourly detail',NAMES,key='hourly_tech')
-    x,s,annual,parts=out[tech]; v=x.iloc[week:week+168]
-    fig=make_subplots(rows=3,cols=1,shared_xaxes=True,subplot_titles=('Charge (+) / discharge (−)','Stored energy (input-equivalent SOC)','Residual load before and after storage'),vertical_spacing=.09)
-    fig.add_trace(go.Bar(x=v.timestamp,y=v.charge_mwh,name='Charging',marker_color='#3978B9'),row=1,col=1)
-    fig.add_trace(go.Bar(x=v.timestamp,y=-v.discharge_mwh,name='Discharging',marker_color='#24958C'),row=1,col=1)
-    fig.add_trace(go.Scatter(x=v.timestamp,y=v.soc_mwh,name='SOC',line=dict(color='#8C73C0')),row=2,col=1);fig.add_hline(y=s['Usable capacity MWh'],row=2,col=1,line_dash='dash')
-    fig.add_trace(go.Scatter(x=v.timestamp,y=v.residual_mw,name='Before'),row=3,col=1);fig.add_trace(go.Scatter(x=v.timestamp,y=v.residual_after_mw,name='After'),row=3,col=1)
-    for row,unit in [(1,'MWh/h'),(2,'MWh'),(3,'MW')]:fig.update_yaxes(title_text=unit,row=row,col=1)
-    fig.update_layout(height=680,barmode='relative',hovermode='x unified');st.plotly_chart(fig,use_container_width=True)
-    st.caption('SOC is limited by the dashed capacity line. The after-curve may nearly overlap the before-curve because a single project is small relative to national load.')
-    monthly=x.assign(month=x.timestamp.dt.tz_convert('Europe/Berlin').dt.strftime('%Y-%m')).groupby('month')[['charge_mwh','discharge_mwh','loss_mwh']].sum().reset_index()
-    st.plotly_chart(px.bar(monthly,x='month',y=['charge_mwh','discharge_mwh','loss_mwh'],barmode='group',labels={'value':'MWh','variable':'Energy flow'},title='Monthly energy flows — operating year 1'),use_container_width=True)
-    st.subheader('3. Derived annual indicators (operating year 1)')
-    summary=pd.DataFrame([{'Technology':n,**o[1]} for n,o in out.items()]);st.dataframe(summary,hide_index=True)
-    c1,c2=st.columns(2)
-    c1.plotly_chart(px.bar(summary,x='Technology',y='DoD cycles',color='Technology',color_discrete_map=TECH_COLOURS,title='Simulated annual DoD cycles'),use_container_width=True)
-    fig=px.bar(summary,x='Technology',y='Charging price EUR/MWh',color='Technology',color_discrete_map=TECH_COLOURS,title='Energy-weighted charging price');fig.add_hline(y=data.price_eur_mwh.mean(),line_dash='dash',annotation_text='Market mean');c2.plotly_chart(fig,use_container_width=True)
-    energy=summary.melt(id_vars='Technology',value_vars=['Charged MWh','Delivered MWh','Loss MWh'],var_name='Flow',value_name='MWh')
-    st.plotly_chart(px.bar(energy,x='Technology',y='MWh',color='Flow',barmode='group',title='Annual electrical energy balance'),use_container_width=True)
-    st.caption('DoD cycles are equivalent usable-capacity turnovers, not start counts. Price is weighted by actual charging MWh; a technology with no charging has no defined charging price. Surplus captured and deficit covered refer to the full national renewable-only residual quantities, not reliability.')
-    st.subheader('4. LCOS: reference inputs vs simulated operation')
-    compare=[]; components=[]
-    for n,o in out.items():
-        compare += [{'Technology':n,'Scenario':'Annual-input reference','EUR/MWh':sum(reference[n][4].values())},{'Technology':n,'Scenario':'Hourly simulation','EUR/MWh':sum(o[3].values())}]
-        components += [{'Technology':n,'Component':k,'EUR/MWh':v} for k,v in o[3].items()]
-        if not np.isfinite(sum(o[3].values())):st.warning(n+': no positive lifetime discharge; hourly LCOS is undefined.')
-    st.plotly_chart(px.bar(pd.DataFrame(compare),x='Technology',y='EUR/MWh',color='Scenario',barmode='group',text_auto='.2f'),use_container_width=True)
-    st.plotly_chart(px.bar(pd.DataFrame(components),x='Technology',y='EUR/MWh',color='Component',barmode='relative',title='Hourly LCOS cost components'),use_container_width=True)
-    st.dataframe(pd.DataFrame(compare),hide_index=True)
-    st.caption('Low utilization increases CAPEX and fixed O&M per delivered MWh. Negative wholesale prices may reduce purchase costs; LCOS is not profit or value of balancing. Each year repeats the historical profile with its own degraded capacity and cyclic SOC, then discounts its costs and delivered energy.')
-    st.plotly_chart(px.line(annual,x='Year',y='Delivered MWh',markers=True,title='Lifetime annual discharge — '+tech),use_container_width=True)
-    with st.expander('Annual cash flows and downloadable results'):
-        st.dataframe(annual,hide_index=True)
-        st.download_button('Download year-1 hourly dispatch',x.to_csv(index=False),'hourly_dispatch_'+tech.split()[0]+'.csv','text/csv')
-        st.download_button('Download lifetime cash flows',annual.to_csv(index=False),'hourly_cashflows_'+tech.split()[0]+'.csv','text/csv')
-        st.download_button('Download technology comparison',summary.to_csv(index=False),'hourly_comparison.csv','text/csv')
-        st.download_button('Download LCOS comparison',pd.DataFrame(compare).to_csv(index=False),'hourly_lcos_comparison.csv','text/csv')
+        st.markdown('Rule-based adaptation of [Bhattacharyya et al. (2024)](https://doi.org/10.1016/j.egycc.2024.100131) and [Irshad et al. (2026)](https://doi.org/10.1016/j.est.2026.122862); LCOS follows the existing Aduama-based model.')
+        st.download_button('Export annual comparison (CSV)',summary.to_csv(index=False),'annual_comparison_2025.csv','text/csv')
+        st.download_button('Export validated 2025 input (CSV)',data.to_csv(index=False),'hourly_2025.csv','text/csv')
 
 
 def main():
@@ -389,4 +381,12 @@ def main():
                 st.dataframe(pd.DataFrame([{'Component':k,'Discounted EUR':costs[k],'EUR/MWh':v} for k,v in parts.items()]),hide_index=True)
     with hourly:
         hourly_tab(p,fx,results)
-if __name__=='__main__': main()
+if __name__=='__main__':
+    import sys
+    if '--prepare-2025' in sys.argv:
+        data, provenance = fetch_hourly(2025)
+        data.to_csv(SNAPSHOT, index=False)
+        SNAPSHOT.with_suffix('.txt').write_text(provenance, encoding='utf-8')
+        print(f'Saved {len(data)} validated hours to {SNAPSHOT}')
+    else:
+        main()
