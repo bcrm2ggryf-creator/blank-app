@@ -7,6 +7,8 @@ GRID_LAW='https://www.gesetze-im-internet.de/enwg_2005/__118.html'
 GRID_SOURCE='https://www.transnetbw.de/de/newsroom/news/vorlaeufige-netzentgelte-fuer-2027'
 CYCLE_SOURCE='https://mediatum.ub.tum.de/doc/1280982/1280982.pdf'
 EXEMPT_YEARS=20
+DEFAULT_FX=1.13
+FX_KEY='exchange_rate'
 
 NAMES=['Lithium-Ion','Pumped Hydro','Hydrogen (compressed gas)']
 SOURCE='https://doi.org/10.1016/j.est.2026.122230'
@@ -19,6 +21,44 @@ for n,values in zip(NAMES,[(.8,.86,.0296,15,179.,245.,8.,.3),(.9,.8,.001,40,169.
 BASE['Pumped Hydro']['N']=100.0
 EQ=[r'E_0=P\tau',r'C_{capex}=1000(c_P P+c_E E_0)/FX',r'E_{d,t}=E_0 DoD\eta_{RTE}N_{cycles}(1-d)^{t-1}',r'C_{O\&M,t}=(1000 fP+v E_{d,t})/FX',r'E_{charge,t}=E_{d,t}/\eta_{RTE}',r'C_{charge,t}=E_{charge,t}p_{elec}',r'C_{grid,t}=E_{charge,t}p_{grid,t}',r'p_{grid,t}=\begin{cases}0 & t\leq 20\\p_{grid} & t>20\end{cases}']
 MAIN=r'LCOS=\frac{C_{capex}+\sum_{t=1}^{T}\frac{C_{O\&M,t}+C_{charge,t}+C_{grid,t}}{(1+r)^t}}{\sum_{t=1}^{T}\frac{E_{d,t}}{(1+r)^t}}'
+
+# Colours distinguish equation provenance, not individual technology costs.
+BLUE='#397DD4'
+GREEN='#168B58'
+ORANGE='#B86B19'
+def coloured(tex, colour):
+    return r'\textcolor{'+colour+'}{'+tex+'}'
+MAIN_COLOURED=(coloured('LCOS=',BLUE)+r'\frac{'+coloured(r'C_{capex}+\sum_{t=1}^{T}',BLUE)
+    +r'\frac{'+coloured(r'C_{O\&M,t}+C_{charge,t}',BLUE)+coloured(r'+C_{grid,t}',GREEN)
+    +r'}{'+coloured(r'(1+r)^t',BLUE)+r'}}{'+coloured(r'\sum_{t=1}^{T}\frac{E_{d,t}}{(1+r)^t}',BLUE)+r'}')
+EQ_COLOURED=[
+    coloured(EQ[0],BLUE),
+    coloured(EQ[1],BLUE),
+    coloured(r'E_{d,t}=E_0 DoD\eta_{RTE}',BLUE)+coloured(r'N_{cycles}',ORANGE)+coloured(r'(1-d)^{t-1}',BLUE),
+    coloured(EQ[3],BLUE),
+    coloured(EQ[4],BLUE),
+    coloured(r'C_{charge,t}=E_{charge,t}',BLUE)+coloured(r'p_{elec}',ORANGE),
+    coloured(EQ[6],GREEN),
+    coloured(EQ[7],GREEN),
+]
+
+def reset_inputs():
+    """Restore the existing German reference scenario, including FX."""
+    st.session_state[FX_KEY]=DEFAULT_FX
+    for n in NAMES:
+        for k,_,_,_,_,_ in FIELDS:
+            st.session_state[n+k]=BASE[n][k]
+
+def texnum(value, decimals=None):
+    if decimals is None:
+        return f'{value:g}'
+    return f'{value:,.{decimals}f}'.replace(',',r'\,')
+
+def show_calculation(label, symbolic, substituted):
+    st.markdown('**'+label+'**')
+    st.latex(symbolic)
+    st.latex(substituted)
+
 def calculate(p,fx):
     E=p['P']*p['tau']; cap=1000*(p['cP']*p['P']+p['cE']*E)/fx; rows=[]
     for t in range(1,int(p['T'])+1):
@@ -35,12 +75,14 @@ def main():
     overview,method,inputs=st.tabs(['Overview','Methodology','Input Parameters'])
     with inputs:
         st.header('Input Parameters'); st.markdown(f'[Aduama et al. (2026)]({SOURCE}) — technology and daily load shifting reference data, Tables 10, 13–14. German market scenario; not a project-specific validation.')
-        fx=st.number_input('Exchange rate (USD per EUR)',min_value=.01,value=1.13,step=.01,format='%.4f'); st.caption('USD-denominated investment and O&M inputs are converted to EUR; charging and grid fees are already in EUR. FX = 1.13 is a rounded conversion assumption.')
+        st.button('Reset all parameters to reference values',on_click=reset_inputs,key='reset_all_parameters')
+        st.caption('Restores the original German reference scenario for all three technologies and the exchange rate, including documented scenario assumptions.')
+        fx=st.number_input('Exchange rate (USD per EUR)',min_value=.01,value=DEFAULT_FX,step=.01,format='%.4f',key=FX_KEY); st.caption('USD-denominated investment and O&M inputs are converted to EUR; charging and grid fees are already in EUR. FX = 1.13 is a rounded conversion assumption.')
         p={n:{} for n in NAMES}
         cols=st.columns([2,1]+[1.4]*3)
         for c,label in zip(cols,['Parameter','Unit']+NAMES): c.write(label)
         for k,sym,label,unit,_,source in FIELDS:
-            cols=st.columns([2,1]+[1.4]*3); cols[0].markdown(f'${sym}$ — {label}'); cols[0].caption(source); cols[1].write(unit)
+            cols=st.columns([2,1]+[1.4]*3); cols[0].markdown(f'${sym}$ — {label}'); cols[1].write(unit)
             for c,n in zip(cols[2:],NAMES):
                 default=BASE[n][k]; lo=1 if k=='T' else .0001 if k in ('P','tau','DoD','eta','N') else -1000. if k=='price' else 0.; hi=1. if k in ('DoD','eta','r') else .9999 if k=='d' else None
                 p[n][k]=c.number_input(f'{n}: {label}',min_value=lo,max_value=hi,value=default,step=1 if k=='T' else .0001 if unit=='fraction' else .01 if k in ('price','grid') else 1.,key=n+k,label_visibility='collapsed',format='%d' if k=='T' else '%.4f')
@@ -49,10 +91,22 @@ def main():
         st.markdown(f'[§ 118(6) EnWG]({GRID_LAW}): this scenario assumes eligible new installations returning electricity to the same grid, with zero fees for years 1–20. Thereafter the editable fee applies. The default 28.60 EUR/MWh is a [2026 average transmission reference]({GRID_SOURCE}), not a storage tariff or future forecast. Capacity charges and other levies are excluded.')
         st.subheader('Parameter comparison'); label=st.selectbox('Parameter',[f[2] for f in FIELDS]); field=next(f for f in FIELDS if f[2]==label); st.plotly_chart(px.bar(x=NAMES,y=[p[n][field[0]] for n in NAMES],labels={'x':'Technology','y':field[3]},title=label),use_container_width=True)
     with method:
-        st.header('Methodology'); st.markdown(f'[Aduama et al. (2026)]({SOURCE}), pp. 14–17. Replacement term omitted as in the source for these three technologies. Grid fees added following the cost category in Friedel et al. (2026), DOI 10.1016/j.est.2026.120679. All equations apply independently to each technology.'); st.latex(MAIN)
-        for eq in EQ: st.latex(eq)
+        st.header('Methodology'); st.markdown(f'[Aduama et al. (2026)]({SOURCE}), pp. 14–17. Replacement term omitted as in the source for these three technologies. Grid fees added following the cost category in Friedel et al. (2026), DOI 10.1016/j.est.2026.120679. All equations apply independently to each technology.')
+        st.latex(MAIN_COLOURED)
+        st.markdown('**Formula development**')
+        st.markdown(f'<span style="color:{BLUE};font-weight:600">Blue</span> — Aduama et al. (2026): base LCOS structure and annual energy and cost equations.<br><span style="color:{GREEN};font-weight:600">Green</span> — grid-fee cost extension, following Friedel et al. (2026); the volumetric fee and exemption schedule are our German scenario implementation.<br><span style="color:{ORANGE};font-weight:600">Orange</span> — existing Aduama inputs adapted to the German scenario (annual cycles and charging price; not new LCOS terms).',unsafe_allow_html=True)
+        st.markdown('**Supporting equations**')
+        for eq in EQ_COLOURED: st.latex(eq)
         st.caption('All calculated costs in EUR, energy in MWh; FX converts only USD technology cost inputs. Constant real scenario values (2025 price and 2026 fee proxy, no escalation). Rates entered as fractions. Hydrogen uses compressed gas, not a cavern. Hourly dispatch is not simulated; annual cycles and charging prices are independent inputs.')
-        st.dataframe(pd.DataFrame([{'Symbol':s,'Parameter':l,'Unit':u,'Source':src} for _,s,l,u,_,src in FIELDS]),hide_index=True)
+        st.subheader('Input parameter definitions')
+        widths=[1.15,2.1,1.5,2.8]
+        for col,label in zip(st.columns(widths),['Symbol','Parameter','Unit','Source']): col.markdown('**'+label+'**')
+        for _,sym,label,unit,_,source in FIELDS:
+            cols=st.columns(widths,vertical_alignment='center')
+            cols[0].latex(sym)
+            cols[1].write(label)
+            cols[2].write(unit)
+            cols[3].write(source)
     with overview:
         st.header('Overview'); st.caption('German market scenario with literature technology data and assumed eligible 20-year grid-fee exemption; no hourly dispatch.'); results={n:calculate(p[n],fx) for n in NAMES}
         for c,n in zip(st.columns(3),NAMES): c.metric(n,f'{sum(results[n][4].values()):.2f} €/MWh')
@@ -63,13 +117,34 @@ def main():
         for n in NAMES:
             E,rows,costs,pvE,parts=results[n]; a=p[n]
             with st.expander(n):
-                st.write(f'Nominal capacity = {a["P"]:g} × {a["tau"]:g} = {E:g} MWh'); st.write(f'CAPEX = 1000 × ({a["cP"]:g} × {a["P"]:g} + {a["cE"]:g} × {E:g}) / {fx:g} = {costs["CAPEX"]:,.2f} EUR')
+                g=texnum
+                eur=r'\;\mathrm{EUR}'
+                mwh=r'\;\mathrm{MWh}'
+                show_calculation('Nominal energy capacity', EQ[0],
+                    rf'E_0={g(a["P"])}\times {g(a["tau"])}={g(E,2)}'+mwh)
+                show_calculation('Initial investment', EQ[1],
+                    rf'C_{{capex}}=\frac{{1000\left({g(a["cP"])}\times {g(a["P"])}+{g(a["cE"])}\times {g(E)}\right)}}{{{g(fx)}}}={g(costs["CAPEX"],2)}'+eur)
                 t=st.selectbox('Operating year',range(1,int(a['T'])+1),key='year'+n); row=rows[t-1]
-                st.write(f'Delivered energy = {E:g} × {a["DoD"]:g} × {a["eta"]:g} × {a["N"]:g} × (1 − {a["d"]:g})^{t-1} = {row["Delivered_MWh"]:,.2f} MWh')
-                st.write(f'Charged energy = {row["Delivered_MWh"]:,.2f} / {a["eta"]:g} = {row["Charged_MWh"]:,.2f} MWh')
-                st.write(f'O&M = (1000 × {a["f"]:g} × {a["P"]:g} + {a["v"]:g} × {row["Delivered_MWh"]:,.2f}) / {fx:g} = {row["OM_EUR"]:,.2f} EUR')
-                st.write(f'Charging = {row["Charged_MWh"]:,.2f} × {a["price"]:g} = {row["Charging_EUR"]:,.2f} EUR')
-                st.write(f'Grid fees = {row["Charged_MWh"]:,.2f} × {row["Grid_fee_EUR_per_MWh"]:g} = {row["Grid_EUR"]:,.2f} EUR'); st.write(f'Discount divisor = (1 + {a["r"]:g})^{t} = {row["Discount_divisor"]:.6f}')
-                st.dataframe(pd.DataFrame(rows),hide_index=True); st.write(f'LCOS = {sum(costs.values()):,.2f} / {pvE:,.2f} = {sum(parts.values()):.2f} EUR/MWh')
+                show_calculation('Annual delivered energy', EQ[2],
+                    rf'E_{{d,{t}}}={g(E)}\times {g(a["DoD"])}\times {g(a["eta"])}\times {g(a["N"])}\times (1-{g(a["d"])})^{{{t-1}}}={g(row["Delivered_MWh"],2)}'+mwh)
+                show_calculation('Annual charged energy', EQ[4],
+                    rf'E_{{charge,{t}}}=\frac{{{g(row["Delivered_MWh"],2)}}}{{{g(a["eta"])}}}={g(row["Charged_MWh"],2)}'+mwh)
+                show_calculation('Annual operation and maintenance costs', EQ[3],
+                    rf'C_{{O\&M,{t}}}=\frac{{1000\times {g(a["f"])}\times {g(a["P"])}+{g(a["v"])}\times {g(row["Delivered_MWh"],2)}}}{{{g(fx)}}}={g(row["OM_EUR"],2)}'+eur)
+                show_calculation('Annual charging electricity costs', EQ[5],
+                    rf'C_{{charge,{t}}}={g(row["Charged_MWh"],2)}\times {g(a["price"])}={g(row["Charging_EUR"],2)}'+eur)
+                st.markdown('**Applicable grid fee**'); st.latex(EQ[7])
+                st.latex(rf'p_{{grid,{t}}}={g(row["Grid_fee_EUR_per_MWh"],2)}\;\mathrm{{EUR/MWh}}')
+                show_calculation('Annual grid fees', EQ[6],
+                    rf'C_{{grid,{t}}}={g(row["Charged_MWh"],2)}\times {g(row["Grid_fee_EUR_per_MWh"])}={g(row["Grid_EUR"],2)}'+eur)
+                show_calculation('Discount divisor',r'DF_t=(1+r)^t',
+                    rf'DF_{{{t}}}=(1+{g(a["r"])})^{{{t}}}={g(row["Discount_divisor"],6)}')
+                st.caption('Displayed intermediate values are rounded; the calculation uses full precision.')
+                st.markdown('**Annual cash flows and energy**'); st.dataframe(pd.DataFrame(rows),hide_index=True)
+                st.markdown('**Discounted lifetime energy and costs**')
+                st.latex(rf'PV_E=\sum_{{t=1}}^{{T}}\frac{{E_{{d,t}}}}{{(1+r)^t}}={g(pvE,2)}'+mwh)
+                st.latex(rf'PV_C=C_{{capex}}+\sum_{{t=1}}^{{T}}\frac{{C_{{O\&M,t}}+C_{{charge,t}}+C_{{grid,t}}}}{{(1+r)^t}}={g(sum(costs.values()),2)}'+eur)
+                st.markdown('**Levelized cost of storage**'); st.latex(MAIN_COLOURED)
+                st.latex(rf'LCOS=\frac{{{g(sum(costs.values()),2)}}}{{{g(pvE,2)}}}={g(sum(parts.values()),2)}\;\mathrm{{EUR/MWh}}')
                 st.dataframe(pd.DataFrame([{'Component':k,'Discounted EUR':costs[k],'EUR/MWh':v} for k,v in parts.items()]),hide_index=True)
 if __name__=='__main__': main()
