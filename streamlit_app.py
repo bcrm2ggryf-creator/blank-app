@@ -407,9 +407,175 @@ def hourly_tab(p,fx,reference,simulation):
         st.download_button('Export validated 2025 input (CSV)',data.to_csv(index=False),'hourly_2025.csv','text/csv')
 
 
+# Additional analyses: use copies of the input parameters; never mutate the reference.
+
+def feasible_annual(p):
+    # Input-equivalent capacity and equal charge/discharge ratings as in hourly dispatch.
+    return p['N']*p['tau']*p['DoD']*(1+p['eta']) <= 8760+1e-8
+
+
+def annual_value(p,fx):
+    return sum(calculate(p,fx)[4].values()) if feasible_annual(p) else np.nan
+
+
+def hourly_values_fast(frame, cases, fx):
+    """Vectorised annual dispatch for multiple designs/ages; same cyclic rule as dispatch()."""
+    ps=[p for p in cases for _ in range(int(p['T']))]
+    ages=np.array([a for p in cases for a in range(int(p['T']))])
+    get=lambda key:np.array([p[key] for p in ps],dtype=float)
+    power=get('P'); eta=get('eta'); cap=power*get('tau')*get('DoD')*(1-get('d'))**ages
+    residual=(frame.demand_mw-frame.renewables_mw).to_numpy(float)
+    prices=frame.price_eur_mwh.to_numpy(float)
+    # The annual map is a composition of clipped translations. For a positive
+    # net translation its smallest fixed point is the upper endpoint image;
+    # otherwise the lower endpoint image is a fixed point (and minimal).
+    lo=np.zeros_like(cap); hi=cap.copy(); shift=np.zeros_like(cap)
+    for r in residual:
+        inc=np.minimum(-r,power) if r<0 else -np.minimum(r,power)/eta
+        lo=np.clip(lo+inc,0,cap); hi=np.clip(hi+inc,0,cap); shift+=inc
+    initial=np.where(shift>1e-10,hi,lo); soc=initial.copy()
+    ein=np.zeros_like(cap); eout=np.zeros_like(cap); cost=np.zeros_like(cap)
+    for r,price in zip(residual,prices):
+        if r<0:
+            ch=np.minimum(np.minimum(-r,power),np.maximum(cap-soc,0)); soc+=ch; ein+=ch; cost+=ch*price
+        else:
+            dis=np.minimum(np.minimum(r,power),np.maximum(soc,0)*eta); soc-=dis/eta; eout+=dis
+    if not np.allclose(soc,initial,atol=1e-5,rtol=1e-8) or not np.allclose(ein-eout/eta,soc-initial,atol=1e-5,rtol=1e-8):
+        raise ValueError('Analysis dispatch energy balance failed.')
+    df=(1+get('r'))**(ages+1)
+    om=(1000*get('f')*power+get('v')*eout)/fx
+    grid=ein*get('grid')*(ages+1>EXEMPT_YEARS)
+    out=[]; pos=0
+    for p in cases:
+        stop=pos+int(p['T']); sl=slice(pos,stop)
+        den=np.sum((eout/df)[sl]); capex=1000*p['P']*(p['cP']+p['cE']*p['tau'])/fx
+        out.append((capex+np.sum(((om+cost+grid)/df)[sl]))/den if den>1e-9 else np.nan); pos=stop
+    return out
+
+@st.cache_data(show_spinner=False)
+def hourly_analysis_values(data,cases,fx):
+    return hourly_values_fast(data,cases,fx)
+
+
+def sweep(p,fx,field,values,data=None):
+    cases=[dict(p[n],**{field:float(x)}) for n in NAMES for x in values]
+    ys=hourly_analysis_values(data,cases,fx) if data is not None else [annual_value(c,fx) for c in cases]
+    return pd.DataFrame([{'Technology':n,'Input':float(x),'LCOS (€/MWh)':y} for (n,x),y in zip(((n,x) for n in NAMES for x in values),ys)])
+
+
+def crossing_rows(frame):
+    # Only adjacent finite samples; no extrapolation across infeasible intervals.
+    from itertools import combinations
+    wide=frame.pivot(index='Input',columns='Technology',values='LCOS (€/MWh)').sort_index()
+    rows=[]
+    for a,b in combinations(NAMES,2):
+        x=wide.index.to_numpy(float); diff=(wide[a]-wide[b]).to_numpy(float)
+        roots=[]
+        for j in range(len(x)):
+            if np.isfinite(diff[j]) and abs(diff[j])<1e-8: roots.append(x[j])
+            if j and np.isfinite(diff[j-1:j+1]).all() and diff[j-1]*diff[j]<0:
+                roots.append(x[j-1]-diff[j-1]*(x[j]-x[j-1])/(diff[j]-diff[j-1]))
+        if np.isfinite(diff).any() and np.all(np.abs(diff[np.isfinite(diff)])<1e-8):
+            rows.append({'Technology A':a,'Technology B':b,'Estimated crossing (h)':'Coincident at all comparable samples'}); continue
+        rows.append({'Technology A':a,'Technology B':b,'Estimated crossing (h)':', '.join(f'{v:.2f}' for v in roots) if roots else ('None in comparable sampled range' if np.isfinite(diff).any() else 'No comparable feasible samples')})
+    return pd.DataFrame(rows)
+
+
+def line_sweep(frame,xlabel):
+    fig=px.line(frame,x='Input',y='LCOS (€/MWh)',color='Technology',color_discrete_map=TECH_COLOURS,markers=True,labels={'Input':xlabel})
+    fig.update_traces(connectgaps=False); fig.update_layout(height=440,legend_title_text='')
+    st.plotly_chart(fig,use_container_width=True)
+
+
+def duration_tab(p,fx,simulation):
+    st.header('Storage Duration & Break-even'); st.caption('Germany | One-factor design comparison; current Input Parameters form the starting point. Power remains fixed; nominal energy capacity and energy CAPEX change with duration.')
+    mode=st.radio('Scenario',[REFERENCE_LABEL,HOURLY_LABEL],horizontal=True,key='duration_mode')
+    lo,hi=st.slider('Nominal capacity-to-power ratio (h)',1,168,(1,48),key='duration_range')
+    if lo==hi: st.info('Choose a non-zero duration range.'); return
+    data=None
+    if mode==HOURLY_LABEL:
+        data=simulation[0]
+        if data is None: st.warning('Historical data unavailable. Select annual reference or restore the 2025 dataset.'); return
+    samples=np.linspace(lo,hi,25)
+    with st.spinner('Calculating duration scenarios…'):
+        frame=sweep(p,fx,'tau',samples,data)
+    line_sweep(frame,'Nominal capacity / power (h)')
+    st.dataframe(crossing_rows(frame),hide_index=True,use_container_width=True)
+    st.caption('Pairwise equal-LCOS crossings are linearly interpolated between 25 samples; they need not be the cheapest option overall. No crossing is assumed beyond the plotted range. A missing line indicates undefined or infeasible LCOS. Nominal duration is not delivered full-power duration: initially the latter is τ × DoD × RTE in this model. Linear cost extrapolation is exploratory, especially at long durations for compressed gas and batteries.')
+    if data is None: st.caption('Annual reference: cycles, price and degradation fixed at current inputs. Points exceeding 8,760 hours of sequential charging plus discharging are excluded.')
+    else: st.caption('Hourly: dispatch is repeated for each duration and operating year; cycles and charging costs are recomputed. Historical 2025 profile is held fixed.')
+    st.download_button('Export duration results (CSV)',frame.to_csv(index=False),'duration_analysis.csv','text/csv')
+
+
+def utilization_tab(p,fx,simulation):
+    st.header('Utilization Rate'); st.caption('Germany | Annual-input controlled experiment; all other current parameters, including effective annual degradation, remain fixed.')
+    lo,hi=st.slider('Annual DoD cycles',1,730,(25,365),key='util_range')
+    if lo==hi: st.info('Choose a non-zero cycle range.'); return
+    frame=sweep(p,fx,'N',np.linspace(lo,hi,41))
+    fig=px.line(frame,x='Input',y='LCOS (€/MWh)',color='Technology',color_discrete_map=TECH_COLOURS,markers=False,labels={'Input':'Annual DoD cycles'})
+    fig.update_traces(connectgaps=False)
+    data,_,out,_=simulation
+    for n in NAMES:
+        base=annual_value(p[n],fx)
+        if np.isfinite(base): fig.add_scatter(x=[p[n]['N']],y=[base],mode='markers',name=n+' reference',marker=dict(color=TECH_COLOURS[n],symbol='circle',size=10))
+        if out is not None:
+            s,_,parts=out[n]; v=sum(parts.values())
+            if np.isfinite(v): fig.add_scatter(x=[s['DoD cycles']],y=[v],mode='markers',name=n+' hourly 2025',marker=dict(color=TECH_COLOURS[n],symbol='diamond',size=11))
+    fig.update_layout(height=460,legend_title_text=''); st.plotly_chart(fig,use_container_width=True)
+    st.caption('Circles = current annual reference; diamonds = first-year simulated cycles with lifetime hourly LCOS. Hourly points need not lie on the curves because charging prices and later-year utilization differ. Points can extend beyond the selected sweep. Infeasible annual cycles are omitted. Fixed degradation isolates utilization; battery cycle-ageing feedback is not modelled in this experiment.')
+    st.download_button('Export utilization results (CSV)',frame.to_csv(index=False),'utilization_analysis.csv','text/csv')
+
+
+def sensitivity_cases(p,pct,price_delta,eta_delta,rate_delta,grid_delta,hourly=False):
+    options=[('Power CAPEX','cP',pct,'relative'),('Energy CAPEX','cE',pct,'relative'),('Fixed O&M','f',pct,'relative'),('Variable O&M','v',pct,'relative'),('Round-trip efficiency','eta',eta_delta,'absolute'),('Real discount rate','r',rate_delta,'absolute'),('Grid fee after year 20','grid',grid_delta,'absolute')]
+    if not hourly: options.append(('Charging electricity price','price',price_delta,'absolute'))
+    out=[]
+    for label,key,delta,kind in options:
+        lo=p[key]*(1-delta) if kind=='relative' else p[key]-delta
+        hi=p[key]*(1+delta) if kind=='relative' else p[key]+delta
+        if key!='price':lo=max(.0001 if key=='eta' else 0.,lo)
+        if key in ('eta','r'):hi=min(1.,hi)
+        out.append((label,key,lo,hi))
+    return out
+
+
+def sensitivity_tab(p,fx,simulation):
+    st.header('Sensitivity Analysis'); st.caption('Germany | One-at-a-time sensitivity around the current inputs. Ranges are analyst-defined stress tests, not statistical confidence intervals.')
+    n=st.selectbox('Technology',NAMES,key='sensitivity_tech')
+    mode=st.radio('Scenario',[REFERENCE_LABEL,HOURLY_LABEL],horizontal=True,key='sensitivity_mode')
+    hourly=mode==HOURLY_LABEL; data=simulation[0] if hourly else None
+    if hourly and data is None: st.warning('Historical data unavailable. Select annual reference.'); return
+    a,b,c=st.columns(3)
+    pct=a.slider('CAPEX / O&M variation (%)',0,50,20,key='sens_pct')/100
+    eta=b.slider('Efficiency variation (percentage points)',0,20,5,key='sens_eta')/100
+    rate=c.slider('Discount-rate variation (percentage points)',0,10,2,key='sens_r')/100
+    a,b=st.columns(2)
+    price=a.slider('Charging price variation (€/MWh)',0,100,20,key='sens_price')
+    grid=b.slider('Post-exemption grid fee variation (€/MWh)',0,60,29,key='sens_grid')
+    base=p[n]; opts=sensitivity_cases(base,pct,price,eta,rate,grid,hourly)
+    cases=[base]+[dict(base,**{key:x}) for _,key,lo,hi in opts for x in (lo,hi)]
+    vals=hourly_analysis_values(data,cases,fx) if hourly else [annual_value(q,fx) for q in cases]
+    baseline=vals[0]; rows=[]
+    for j,(label,key,lo,hi) in enumerate(opts): rows.append({'Parameter':label,'Low input':lo,'High input':hi,'LCOS low input':vals[1+2*j],'LCOS high input':vals[2+2*j]})
+    if hourly:
+        # Dispatch is independent of price. Uniform shifts therefore preserve all flows.
+        values=[hourly_analysis_values(data.assign(price_eur_mwh=data.price_eur_mwh+shift),[base],fx)[0] for shift in (-price,price)]
+        rows.append({'Parameter':'Hourly electricity price shift (€/MWh)','Low input':-price,'High input':price,'LCOS low input':values[0],'LCOS high input':values[1]})
+    f=pd.DataFrame(rows); f['Low input Δ']=f['LCOS low input']-baseline; f['High input Δ']=f['LCOS high input']-baseline
+    f['Impact']=f[['Low input Δ','High input Δ']].abs().max(axis=1); f=f.sort_values('Impact',ascending=True)
+    if not np.isfinite(baseline): st.warning('Current baseline has no defined feasible LCOS. Adjust Input Parameters.'); return
+    st.metric('Baseline LCOS',f'{baseline:,.2f} €/MWh')
+    fig=go.Figure()
+    for k,color in [('Low input Δ','#24958C'),('High input Δ','#D97757')]:fig.add_bar(y=f.Parameter,x=f[k],orientation='h',name=k,marker_color=color)
+    fig.update_layout(barmode='group',height=480,xaxis_title='Change from baseline (€/MWh)',legend_title_text=''); st.plotly_chart(fig,use_container_width=True)
+    st.dataframe(f.drop(columns='Impact').round(4),hide_index=True,use_container_width=True)
+    st.caption('Low/high refer to input values, not resulting LCOS. Efficiency and discount rate are fractions in the table. Non-negative cost and rate bounds and physical efficiency bounds are enforced. Missing outcomes indicate infeasibility or no discharge. Hourly price sensitivity shifts all historical prices without changing the surplus-based dispatch rule. Grid fee changes affect only operating years after year 20.')
+    st.download_button('Export sensitivity results (CSV)',f.drop(columns='Impact').to_csv(index=False),'sensitivity_analysis.csv','text/csv')
+
+
 def main():
     st.set_page_config(page_title='SERTS | LCOS',layout='wide'); st.title('SERTS Assignment'); st.markdown('### Techno-economic comparison of electricity storage technologies')
-    overview,method,inputs,hourly=st.tabs(['Overview','Methodology','Input Parameters','Hourly Grid Balancing'])
+    overview,method,inputs,hourly,duration,utilization,sensitivity=st.tabs(['Overview','Methodology','Input Parameters','Hourly Grid Balancing','Storage Duration & Break-even','Utilization Rate','Sensitivity Analysis'])
     with inputs:
         st.header('Input Parameters'); st.markdown(f'[Aduama et al. (2026)]({SOURCE}) — technology and daily load shifting reference data, Tables 10, 13–14. German market scenario; not a project-specific validation.')
         st.button('Reset all parameters to reference values',on_click=reset_inputs,key='reset_all_parameters')
@@ -455,6 +621,12 @@ def main():
         show_overview(p,fx,reference,simulation,use_hourly)
     with hourly:
         hourly_tab(p,fx,reference,simulation)
+    with duration:
+        duration_tab(p,fx,simulation)
+    with utilization:
+        utilization_tab(p,fx,simulation)
+    with sensitivity:
+        sensitivity_tab(p,fx,simulation)
 if __name__=='__main__':
     import sys
     if '--prepare-2025' in sys.argv:
