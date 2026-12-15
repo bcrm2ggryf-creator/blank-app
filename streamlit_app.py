@@ -539,12 +539,65 @@ def sensitivity_cases(p,pct,price_delta,eta_delta,rate_delta,grid_delta,hourly=F
     return out
 
 
+def adjusted_sensitivity_case(base, changes, hourly=False):
+    """Apply signed live adjustments to a copy; historical price shift is separate."""
+    q=dict(base)
+    for key in ('cP','cE','f','v'):
+        q[key]=max(0.,base[key]*(1+changes[key]/100))
+    q['eta']=min(1.,max(.0001,base['eta']+changes['eta']/100))
+    q['r']=min(1.,max(0.,base['r']+changes['r']/100))
+    q['grid']=max(0.,base['grid']+changes['grid'])
+    if not hourly:
+        q['price']=base['price']+changes['price']
+    return q, changes['price'] if hourly else 0.
+
+
+def live_sensitivity(base,fx,hourly,data,baseline):
+    st.subheader('Live LCOS — adjusted scenario')
+    st.caption('Move any slider left or right to reduce or increase that input. All live adjustments are applied together to the selected technology. Zero restores the current Input Parameters; those inputs are not overwritten.')
+    metrics=st.container()
+    cols=st.columns(2)
+    changes={}
+    specs=[('cP','Power CAPEX (%)',50),('cE','Energy CAPEX (%)',50),
+           ('f','Fixed O&M (%)',50),('v','Variable O&M (%)',50),
+           ('eta','Round-trip efficiency (percentage points)',20),('r','Discount rate (percentage points)',10),
+           ('price','Hourly electricity price shift (€/MWh)' if hourly else 'Charging electricity price change (€/MWh)',100),
+           ('grid','Post-exemption grid fee change (€/MWh)',60)]
+    for j,(key,label,limit) in enumerate(specs):
+        changes[key]=cols[j%2].slider(label,-limit,limit,0,key='live_sens_'+key)
+    q,shift=adjusted_sensitivity_case(base,changes,hourly)
+    if hourly:
+        if q==base and shift==0:
+            adjusted=baseline
+        else:
+            shifted=data if shift==0 else data.assign(price_eur_mwh=data.price_eur_mwh+shift)
+            adjusted=hourly_analysis_values(shifted,[q],fx)[0]
+    else:
+        adjusted=annual_value(q,fx)
+    with metrics:
+        a,b,c=st.columns(3)
+        a.metric('Baseline LCOS',f'{baseline:,.2f} €/MWh' if np.isfinite(baseline) else 'Undefined')
+        b.metric('Adjusted LCOS',f'{adjusted:,.2f} €/MWh' if np.isfinite(adjusted) else 'Undefined',
+                 delta=f'{adjusted-baseline:+,.2f} €/MWh' if np.isfinite(adjusted) and np.isfinite(baseline) else None,
+                 delta_color='inverse')
+        c.metric('Relative LCOS change',f'{100*(adjusted-baseline)/abs(baseline):+.2f}%' if np.isfinite(adjusted) and np.isfinite(baseline) and abs(baseline)>1e-12 else '—')
+    if not np.isfinite(adjusted):
+        st.warning('Adjusted scenario has no defined feasible LCOS (infeasible annual utilization or no delivered energy).')
+    st.caption('Efficiency, discount rate and grid fees are bounded to valid model ranges. Degradation is held fixed. Grid fee changes apply only after year 20.' + (' Hourly dispatch is recalculated when efficiency changes; the price shift does not alter the surplus-based dispatch rule.' if hourly else ''))
+
+
 def sensitivity_tab(p,fx,simulation):
     st.header('Sensitivity Analysis'); st.caption('Germany | One-at-a-time sensitivity around the current inputs. Ranges are analyst-defined stress tests, not statistical confidence intervals.')
     n=st.selectbox('Technology',NAMES,key='sensitivity_tech')
     mode=st.radio('Scenario',[REFERENCE_LABEL,HOURLY_LABEL],horizontal=True,key='sensitivity_mode')
     hourly=mode==HOURLY_LABEL; data=simulation[0] if hourly else None
     if hourly and data is None: st.warning('Historical data unavailable. Select annual reference.'); return
+    base=p[n]
+    baseline=hourly_analysis_values(data,[base],fx)[0] if hourly else annual_value(base,fx)
+    live_sensitivity(base,fx,hourly,data,baseline)
+    st.divider()
+    st.subheader('One-at-a-time sensitivity ranges')
+    st.caption('These sliders set symmetric test ranges for the existing tornado chart; they do not change the live scenario above.')
     a,b,c=st.columns(3)
     pct=a.slider('CAPEX / O&M variation (%)',0,50,20,key='sens_pct')/100
     eta=b.slider('Efficiency variation (percentage points)',0,20,5,key='sens_eta')/100
@@ -564,7 +617,6 @@ def sensitivity_tab(p,fx,simulation):
     f=pd.DataFrame(rows); f['Low input Δ']=f['LCOS low input']-baseline; f['High input Δ']=f['LCOS high input']-baseline
     f['Impact']=f[['Low input Δ','High input Δ']].abs().max(axis=1); f=f.sort_values('Impact',ascending=True)
     if not np.isfinite(baseline): st.warning('Current baseline has no defined feasible LCOS. Adjust Input Parameters.'); return
-    st.metric('Baseline LCOS',f'{baseline:,.2f} €/MWh')
     fig=go.Figure()
     for k,color in [('Low input Δ','#24958C'),('High input Δ','#D97757')]:fig.add_bar(y=f.Parameter,x=f[k],orientation='h',name=k,marker_color=color)
     fig.update_layout(barmode='group',height=480,xaxis_title='Change from baseline (€/MWh)',legend_title_text=''); st.plotly_chart(fig,use_container_width=True)
