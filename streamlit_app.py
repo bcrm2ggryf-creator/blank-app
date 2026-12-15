@@ -335,7 +335,7 @@ def main():
     st.set_page_config(page_title='SERTS Assignment | LCOS Model',layout='wide')
     st.title('SERTS Assignment')
     st.markdown('### A Techno-Economic Comparison for the Levelized Cost of Storage of Lithium-Ion Batteries, Pumped Hydro, and Hydrogen Storage for Grid Balancing')
-    st.caption('Analytical model · Chapter 2 equations · Version 4 · source currency inputs')
+    st.caption('Analytical model · Chapter 2 equations · Version 4.1 · source currency inputs')
     def key(name,k): return 'v4_'+name+'_'+k
     for name in NAMES:
         for k,v in NATIVE_BASE[name].items(): st.session_state.setdefault(key(name,k),v)
@@ -423,7 +423,7 @@ def main():
         cols=st.columns([.9,1.5,.65,3.8,1.55])
         for c,l in zip(cols,['Symbol','Variable','Unit','Formula','Direct input parameters']): c.markdown('**'+l+'**')
         for sym,label,unit,equations,direct in EQ_ROWS:
-            cols=st.columns([.9,1.5,.65,3.8,1.55]); cols[0].markdown('$'+sym+'$'); cols[1].write(label); cols[2].write('See cell' if show_currency and k in MONETARY_KEYS else unit)
+            cols=st.columns([.9,1.5,.65,3.8,1.55]); cols[0].markdown('$'+sym+'$'); cols[1].write(label); cols[2].write(unit)
             for eq in equations: cols[3].latex(eq)
             if sym=='E_{out,t}': cols[3].caption('If cycle lifetime is disabled: L = calendar lifetime.')
             cols[4].markdown('$'+direct+'$'); st.divider()
