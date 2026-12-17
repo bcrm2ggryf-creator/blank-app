@@ -77,6 +77,7 @@ from pathlib import Path
 from plotly import graph_objects as go
 
 DATA_API='https://api.energy-charts.info/'
+CHART_DATA_URL='https://www.energy-charts.info/charts/power/data/de/year_{year}.json'
 HOURLY_COLUMNS=['timestamp','demand_mw','renewables_mw','price_eur_mwh']
 TECH_COLOURS=dict(zip(NAMES,['#3978B9','#24958C','#8C73C0']))
 
@@ -159,6 +160,71 @@ def fetch_hourly(year):
     return validate_hourly(frame,year), 'Energy-Charts.info / Fraunhofer ISE ('+endpoint+'); prices: Bundesnetzagentur | SMARD.de via Energy-Charts /price, DE-LU. CC BY 4.0. Renewable series: '+', '.join(sources)+'. Retrieved '+pd.Timestamp.now(tz='UTC').isoformat()
 
 
+def parse_chart_hourly(payload, year):
+    """Official Energy-Charts public-net-power chart, including DE-LU prices."""
+    start,end=year_bounds(year)
+    expected=pd.date_range(start,end,freq='15min',inclusive='left')
+    header=payload[0]
+    if header['y0AxisLabel'][0]['en']!='Power (MW)':
+        raise ValueError('Unexpected Energy-Charts chart power unit.')
+    idx=pd.to_datetime(header['xAxisValues'],unit='ms',utc=True)
+    if not idx.equals(expected):
+        raise ValueError('Chart data has missing/duplicate 15-minute intervals.')
+    def name(item):
+        label=item['name']
+        return (label[0] if isinstance(label,list) else label)['en']
+    series={name(item):item for item in payload}
+    sources=['Solar','Wind onshore','Wind offshore','Biomass','Hydro Run-of-River','Hydro water reservoir','Geothermal']
+    def values(label):
+        item=series[label]
+        if 'xAxisValues' in item and not pd.to_datetime(item['xAxisValues'],unit='ms',utc=True).equals(idx):
+            raise ValueError(f'Timestamps differ for {label}.')
+        a=np.asarray(item['data'],dtype=float)
+        if a.shape!=(len(idx),) or not np.isfinite(a).all():
+            raise ValueError(f'Missing or invalid data for {label}.')
+        return a
+    price_label='Day Ahead Auction (DE-LU)'
+    if series[price_label]['unit']!='EUR/MWh':
+        raise ValueError('Unexpected Energy-Charts chart price unit.')
+    demand=values('Load'); renewable=np.asarray([values(n) for n in sources])
+    if (demand<0).any() or (renewable<0).any():
+        raise ValueError('Negative demand or renewable power in chart data.')
+    prices=values(price_label)
+    quarter=pd.DataFrame({'demand_mw':demand,'renewables_mw':renewable.sum(axis=0),'price_eur_mwh':prices},index=idx)
+    # The chart repeats each hourly price four times before the market switched
+    # to 15-minute products on 1 October 2025; the mean preserves those prices.
+    if year==2025:
+        cut=pd.Timestamp('2025-10-01',tz='Europe/Berlin').tz_convert('UTC')
+        pre=quarter.loc[quarter.index<cut,'price_eur_mwh']
+        if not (pre.groupby(pre.index.floor('h')).nunique()==1).all():
+            raise ValueError('Unexpected pre-October 2025 price resolution.')
+    hourly=quarter.resample('h').mean().rename_axis('timestamp').reset_index()
+    provenance=(f'Energy-Charts.info / Fraunhofer ISE, public net electricity generation in Germany {year} '
+                '(energetically corrected chart values; MW); Day Ahead Auction (DE-LU), '
+                'Bundesnetzagentur | SMARD.de via Energy-Charts (EUR/MWh). '
+                f'Official chart data: {CHART_DATA_URL.format(year=year)}. '
+                'Renewable series: '+', '.join(sources)+'. '
+                'Source update: '+pd.to_datetime(header['date'],unit='ms',utc=True).isoformat()+'. '
+                'Retrieved: '+pd.Timestamp.now(tz='UTC').isoformat()+'. '
+                '15-minute values averaged to hours; negative prices retained.')
+    return validate_hourly(hourly,year),provenance
+
+
+def fetch_chart_hourly(year):
+    r=requests.get(CHART_DATA_URL.format(year=year),timeout=50)
+    r.raise_for_status()
+    return parse_chart_hourly(r.json(),year)
+
+
+def save_snapshot(data,provenance):
+    """Never write incomplete downloads; persist validated historical data."""
+    data=validate_hourly(data,2025)
+    tmp=SNAPSHOT.with_suffix('.csv.tmp')
+    data.to_csv(tmp,index=False)
+    tmp.replace(SNAPSHOT)
+    SNAPSHOT.with_suffix('.txt').write_text(provenance,encoding='utf-8')
+
+
 def dispatch(frame,p,age=0):
     """One independent, cyclic model year. SOC in input-equivalent MWh."""
     cap=p['P']*p['tau']*p['DoD']*(1-p['d'])**age
@@ -223,7 +289,21 @@ def load_2025(snapshot_version):
         meta = SNAPSHOT.with_suffix('.txt')
         provenance = meta.read_text(encoding='utf-8').strip() if meta.exists() else 'Local hourly_2025.csv; source metadata not supplied. Verify provenance before citing.'
         return data, provenance + ' | Local 2025 snapshot.'
-    return fetch_hourly(2025)
+    # Same official provider, using the public chart export rather than the API.
+    # This branch is normally not needed: the ZIP includes the fixed dataset.
+    try:
+        data, provenance = fetch_chart_hourly(2025)
+    except (requests.RequestException,KeyError,ValueError,TypeError,IndexError) as chart_error:
+        try:
+            data, provenance = fetch_hourly(2025)
+        except (requests.RequestException,KeyError,ValueError,TypeError) as api_error:
+            raise ValueError(f'Both Energy-Charts sources unavailable. Chart: {chart_error}; API: {api_error}') from api_error
+    try:
+        save_snapshot(data,provenance)
+    except OSError:
+        # Read-only deployments may still use the validated Streamlit cache.
+        pass
+    return data,provenance
 
 @st.cache_data(show_spinner=False)
 def annual_results(data, params, fx):
@@ -367,7 +447,7 @@ def hourly_tab(p,fx,reference,simulation):
     data,provenance,out,error=simulation
     if error is not None:
         st.error(f'2025 simulation unavailable: {error}')
-        st.caption('The app automatically uses a local hourly_2025.csv snapshot if present; otherwise it retrieves the official Energy-Charts data. No estimated or synthetic results are shown. If the source is temporarily unavailable, refresh the app later or add the validated snapshot to the repository.')
+        st.caption('Keep the included hourly_2025.csv and hourly_2025.txt next to streamlit_app.py. Without the snapshot, the app attempts the official Energy-Charts chart data and then the API. No estimated or synthetic results are used.')
         return
     summary,energy,lcos=comparison_tables(out,reference)
     summary['Reference cycles']=[p[n]['N'] for n in NAMES]
@@ -392,7 +472,7 @@ def hourly_tab(p,fx,reference,simulation):
             st.warning(f'{n}: no positive lifetime discharge; hourly LCOS is undefined (not zero).')
     st.markdown('**Interpretation:** Charging is restricted to hours when selected renewable generation exceeds national grid load. The same assets, investment costs and efficiencies are used in both models. Lower throughput can raise capital and fixed O&M per discharged MWh, even if charging electricity becomes cheaper. This is a conservative renewable-surplus dispatch scenario, not an optimized market operation or a profitability assessment. A higher LCOS does not establish that storage is uneconomic in Germany.')
     with st.expander('Data and method',expanded=False):
-        st.markdown('[Energy-Charts API / Fraunhofer ISE](https://api.energy-charts.info/) — German public net generation and grid load (MW); [Bundesnetzagentur | SMARD.de](https://www.smard.de/home/downloadcenter/download-marktdaten) — DE-LU day-ahead prices (EUR/MWh), via Energy-Charts. CC BY 4.0.')
+        st.markdown('[Energy-Charts / Fraunhofer ISE](https://www.energy-charts.info/charts/power/chart.htm?c=DE&l=en&interval=year&year=2025) — German public net generation and grid load (MW); [Bundesnetzagentur | SMARD.de](https://www.smard.de/home/downloadcenter/download-marktdaten) — DE-LU day-ahead prices (EUR/MWh), via Energy-Charts. See the dataset provenance below.')
         st.caption(provenance)
         st.caption(f'{len(data):,} validated hourly intervals. Mean market price: {data.price_eur_mwh.mean():.2f} €/MWh. Renewable-surplus hours: {int((data.renewables_mw>data.demand_mw).sum()):,}.')
         st.markdown('The calendar year is aligned to German local time and stored in UTC. Quarter-hourly power and prices are averaged to hours; missing and duplicate timestamps are rejected. Residual load excludes conventional generation, imports, exports and network constraints. All round-trip losses are represented on discharge (input-equivalent SOC). Charging and discharging are limited by power and capacity; cyclic SOC avoids net stock changes. The historical year is repeated across project life with declining usable capacity; the effective degradation input, fixed and variable costs, grid-fee scenario and discount rate remain unchanged. The manual cycles and charging price inputs apply only to the annual-input reference. Positive residual load does not imply actual unserved demand, and negative residual load does not imply measured curtailment.')
@@ -682,9 +762,8 @@ def main():
 if __name__=='__main__':
     import sys
     if '--prepare-2025' in sys.argv:
-        data, provenance = fetch_hourly(2025)
-        data.to_csv(SNAPSHOT, index=False)
-        SNAPSHOT.with_suffix('.txt').write_text(provenance, encoding='utf-8')
+        data, provenance = fetch_chart_hourly(2025)
+        save_snapshot(data, provenance)
         print(f'Saved {len(data)} validated hours to {SNAPSHOT}')
     else:
         main()
